@@ -97,13 +97,13 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton size="lg">
-              <div className="flex aspect-square size-8 items-center justify-center rounded-lg bg-slate-900 text-white">
-                <div className="size-4 rounded-full border-2 border-white" />
-              </div>
-              <div className="flex flex-col gap-0.5 leading-none">
+              <span className="flex aspect-square size-8 items-center justify-center rounded-lg bg-slate-900 text-white">
+                <span className="size-4 rounded-full border-2 border-white" />
+              </span>
+              <span className="flex flex-col gap-0.5 leading-none">
                 <span className="text-sm font-semibold">媒体矩阵指挥部</span>
                   <span className="text-[10px] font-medium text-slate-500">Matrix Control Center</span>
-              </div>
+              </span>
             </SidebarMenuButton>
           </SidebarMenuItem>
         </SidebarMenu>

@@ -1,0 +1,2 @@
+[console_scripts]
+toutiao-pipeline = toutiao_pipeline.cli:main

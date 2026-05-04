@@ -1,0 +1,12 @@
+.env
+accounts.json
+.venv/
+__pycache__/
+*.pyc
+output/
+.browser/
+playwright-report/
+.gemini/
+.vscode/
+.idea/
+*.log

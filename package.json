@@ -1,0 +1,14 @@
+{
+  "name": "toutiao-matrix-control-center",
+  "version": "1.0.0",
+  "description": "头条矩阵控制中心 - 全栈自动化平台",
+  "scripts": {
+    "dev:backend": "python backend/run_api.py",
+    "dev:frontend": "cd frontend && npm run dev",
+    "dev": "npx concurrently \"npm run dev:backend\" \"npm run dev:frontend\"",
+    "install:all": "pip install -e ./backend && cd frontend && npm install"
+  },
+  "dependencies": {
+    "concurrently": "^8.2.2"
+  }
+}

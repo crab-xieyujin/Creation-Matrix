@@ -1,0 +1,7 @@
+beautifulsoup4>=4.12.3
+markdown>=3.7
+python-dotenv>=1.0.1
+requests>=2.32.3
+
+[publish]
+playwright>=1.54.0

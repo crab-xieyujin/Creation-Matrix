@@ -1,0 +1,689 @@
+"use client";
+
+import React, { useEffect, useMemo, useState } from "react";
+import axios from "axios";
+import {
+  ChevronDown,
+  ChevronUp,
+  Key,
+  Play,
+  Plus,
+  RefreshCw,
+  Settings2,
+  TrendingUp,
+  Zap,
+} from "lucide-react";
+
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Separator } from "@/components/ui/separator";
+import { SidebarTrigger } from "@/components/ui/sidebar";
+import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
+import { Toaster } from "@/components/ui/sonner";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { toast } from "sonner";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8081";
+
+type Account = {
+  name: string;
+  enabled: boolean;
+  mode?: string;
+  config_override?: {
+    toutiao_category?: string;
+    topic_keywords?: string[];
+  };
+};
+
+type HistoryItem = {
+  id: string;
+  title: string;
+  timestamp: string;
+  account: string;
+};
+
+type HotspotChannel = {
+  id: string;
+  name: string;
+  enabled: boolean;
+};
+
+type HotspotItem = {
+  title: string;
+  url?: string;
+};
+
+type HotspotData = Record<string, HotspotItem[]>;
+
+type RadarOccurrence = {
+  channelId: string;
+  channelName: string;
+  rank: number;
+  title: string;
+  url?: string;
+};
+
+type RadarCluster = {
+  id: string;
+  title: string;
+  normalizedTitle: string;
+  occurrences: RadarOccurrence[];
+  sourceCount: number;
+  bestRank: number;
+  score: number;
+};
+
+const normalizeTopicTitle = (title: string) =>
+  title
+    .toLowerCase()
+    .replace(/[【】[\]（）()《》“”"'‘’：:；;。!！，,？?。\-\s]/g, "")
+    .replace(/[0-9１２３４５６７８９０]/g, "")
+      .replace(/今日|最新|回应|现场|热搜|热点|当前|榜单|突发|官方|曝光|热议/g, "");
+
+const toChars = (value: string) => new Set(value.split(""));
+
+const toBigrams = (value: string) => {
+  if (value.length < 2) {
+    return new Set([value]);
+  }
+
+  const grams = new Set<string>();
+  for (let i = 0; i < value.length - 1; i += 1) {
+    grams.add(value.slice(i, i + 2));
+  }
+  return grams;
+};
+
+const longestCommonSubstringLength = (a: string, b: string) => {
+  if (!a || !b) {
+    return 0;
+  }
+
+  const dp = Array.from({ length: a.length + 1 }, () => Array<number>(b.length + 1).fill(0));
+  let maxLength = 0;
+
+  for (let i = 1; i <= a.length; i += 1) {
+    for (let j = 1; j <= b.length; j += 1) {
+      if (a[i - 1] === b[j - 1]) {
+        dp[i][j] = dp[i - 1][j - 1] + 1;
+        maxLength = Math.max(maxLength, dp[i][j]);
+      }
+    }
+  }
+
+  return maxLength;
+};
+
+const topicSimilarity = (a: string, b: string) => {
+  if (!a || !b) {
+    return 0;
+  }
+
+  if (a === b) {
+    return 1;
+  }
+
+  if ((a.includes(b) || b.includes(a)) && Math.min(a.length, b.length) >= 5) {
+    return 0.94;
+  }
+
+  const gramsA = toBigrams(a);
+  const gramsB = toBigrams(b);
+  const charsA = toChars(a);
+  const charsB = toChars(b);
+  let bigramOverlap = 0;
+  let charOverlap = 0;
+
+  gramsA.forEach((gram) => {
+    if (gramsB.has(gram)) {
+      bigramOverlap += 1;
+    }
+  });
+
+  charsA.forEach((char) => {
+    if (charsB.has(char)) {
+      charOverlap += 1;
+    }
+  });
+
+  const bigramScore = (2 * bigramOverlap) / (gramsA.size + gramsB.size);
+  const charScore = (2 * charOverlap) / (charsA.size + charsB.size);
+  const substringScore = longestCommonSubstringLength(a, b) / Math.min(a.length, b.length);
+
+  return Math.max(bigramScore, charScore * 0.96, substringScore);
+};
+
+const pickClusterTitle = (occurrences: RadarOccurrence[]) =>
+  [...occurrences]
+    .sort((a, b) => a.title.length - b.title.length || a.rank - b.rank)[0]
+    ?.title ?? "";
+
+const aggregateHotspots = (channels: HotspotChannel[], hotspotData: HotspotData) => {
+  const enabledChannels = channels.filter((channel) => channel.enabled);
+  const clusters: RadarCluster[] = [];
+
+  enabledChannels.forEach((channel) => {
+    const items = hotspotData[channel.id] ?? [];
+    items.forEach((item, index) => {
+      const normalizedTitle = normalizeTopicTitle(item.title);
+      if (!normalizedTitle) {
+        return;
+      }
+
+      const occurrence: RadarOccurrence = {
+        channelId: channel.id,
+        channelName: channel.name,
+        rank: index + 1,
+        title: item.title,
+        url: item.url,
+      };
+
+      let matchedClusterIndex = -1;
+      let bestScore = 0;
+
+      clusters.forEach((cluster, clusterIndex) => {
+        const score = topicSimilarity(cluster.normalizedTitle, normalizedTitle);
+        if (score > bestScore) {
+          bestScore = score;
+          matchedClusterIndex = clusterIndex;
+        }
+      });
+
+      if (matchedClusterIndex >= 0 && bestScore >= 0.58) {
+        const clusterToUpdate = clusters[matchedClusterIndex];
+        const alreadyExists = clusterToUpdate.occurrences.some(
+          (entry) => entry.channelId === occurrence.channelId
+        );
+        if (!alreadyExists) {
+          clusterToUpdate.occurrences.push(occurrence);
+          clusterToUpdate.occurrences.sort((a, b) => a.rank - b.rank);
+          clusterToUpdate.title = pickClusterTitle(clusterToUpdate.occurrences);
+          clusterToUpdate.sourceCount = new Set(clusterToUpdate.occurrences.map((entry) => entry.channelId)).size;
+          clusterToUpdate.bestRank = Math.min(...clusterToUpdate.occurrences.map((entry) => entry.rank));
+          clusterToUpdate.score = clusterToUpdate.occurrences.reduce((sum, entry) => sum + (101 - entry.rank), 0);
+        }
+        return;
+      }
+
+      clusters.push({
+        id: `${channel.id}-${index}`,
+        title: item.title,
+        normalizedTitle,
+        occurrences: [occurrence],
+        sourceCount: 1,
+        bestRank: index + 1,
+        score: 100 - index,
+      });
+    });
+  });
+
+  return clusters
+    .sort((a, b) => {
+      if (b.sourceCount !== a.sourceCount) {
+        return b.sourceCount - a.sourceCount;
+      }
+      if (a.bestRank !== b.bestRank) {
+        return a.bestRank - b.bestRank;
+      }
+      return b.score - a.score;
+    })
+    .slice(0, 20);
+};
+
+const getRankColorClass = (rank: number) => {
+  if (rank === 1) {
+    return "bg-rose-500 text-white";
+  }
+  if (rank === 2) {
+    return "bg-orange-400 text-white";
+  }
+  if (rank === 3) {
+    return "bg-amber-400 text-white";
+  }
+  return "bg-transparent text-slate-700";
+};
+
+export default function Dashboard() {
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [hotspotChannels, setHotspotChannels] = useState<HotspotChannel[]>([]);
+  const [hotspotData, setHotspotData] = useState<HotspotData>({});
+  const [loading, setLoading] = useState(false);
+  const [expandedRadarId, setExpandedRadarId] = useState<string | null>(null);
+  const [hasInitializedRadar, setHasInitializedRadar] = useState(false);
+
+  // 账号编辑状态
+  const [isDialogOpen, setIsDialogOpen] = useState(false);
+  const [editingAccount, setEditingAccount] = useState<Account>({
+    name: "",
+    enabled: true,
+    mode: "draft",
+    config_override: {
+      toutiao_category: "科技",
+      topic_keywords: [],
+    },
+  });
+  const [isNewAccount, setIsNewAccount] = useState(false);
+
+  const radarTopics = useMemo(() => aggregateHotspots(hotspotChannels, hotspotData), [hotspotChannels, hotspotData]);
+
+  async function fetchData() {
+    setLoading(true);
+    try {
+      const [accRes, histRes, hotspotChannelRes, hotspotDataRes] = await Promise.all([
+        axios.get<Account[]>(`${API_BASE}/api/accounts`),
+        axios.get<HistoryItem[]>(`${API_BASE}/api/history`),
+        axios.get<HotspotChannel[]>(`${API_BASE}/api/hotspots/channels`),
+        axios.get<HotspotData>(`${API_BASE}/api/hotspots/data`),
+      ]);
+      const nextRadarTopics = aggregateHotspots(hotspotChannelRes.data, hotspotDataRes.data);
+      setAccounts(accRes.data);
+      setHistory(histRes.data);
+      setHotspotChannels(hotspotChannelRes.data);
+      setHotspotData(hotspotDataRes.data);
+      if (!hasInitializedRadar && nextRadarTopics.length > 0) {
+        setExpandedRadarId(nextRadarTopics[0].id);
+        setHasInitializedRadar(true);
+      } else if (expandedRadarId && !nextRadarTopics.some((item) => item.id === expandedRadarId)) {
+        setExpandedRadarId(null);
+      }
+    } catch {
+      toast.error("数据加载失败，请检查后端 API 是否已启动");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void fetchData();
+    }, 0);
+
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleRun = async (accountName: string | null = null, index: number = 0) => {
+    setLoading(true);
+    try {
+      await axios.post(`${API_BASE}/api/run`, { account_name: accountName, index });
+      toast.success(accountName ? `账号 ${accountName} 已启动任务` : "轮询任务已启动");
+    } catch {
+      toast.error("任务启动失败");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSaveAccount = async () => {
+    setLoading(true);
+    try {
+      await axios.post(`${ API_BASE } / api / accounts`, editingAccount);
+      toast.success(isNewAccount ? "账号已添加" : "账号配置已更新");
+      setIsDialogOpen(false);
+      void fetchData();
+    } catch {
+      toast.error("保存失败");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleInitLogin = async (name: string) => {
+    try {
+      await axios.post(`${ API_BASE } / api / init - login / ${ name }`);
+      toast.info("登录窗口已启动，请在后台控制台完成登录");
+    } catch {
+      toast.error("启动登录失败");
+    }
+  };
+
+  const openEditDialog = (account: Account | null = null) => {
+    if (account) {
+      setEditingAccount({
+        ...account,
+        config_override: {
+          toutiao_category: "科技",
+          topic_keywords: [],
+          ...account.config_override,
+        },
+      });
+      setIsNewAccount(false);
+    } else {
+      setEditingAccount({
+        name: "",
+        enabled: true,
+        mode: "draft",
+        config_override: {
+          toutiao_category: "科技",
+          topic_keywords: [],
+        },
+      });
+      setIsNewAccount(true);
+    }
+    setIsDialogOpen(true);
+  };
+
+  return (
+    <div className="flex min-h-screen flex-col bg-slate-50/50 p-2 lg:p-4">
+      <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-l-0 border-slate-200 bg-white shadow-sm">
+        <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4">
+          <div className="flex flex-1 items-center gap-2">
+            <SidebarTrigger className="-ml-1" />
+            <Separator orientation="vertical" className="mx-2 h-4" />
+            <h1 className="text-sm font-semibold text-slate-900">Dashboard</h1>
+          </div>
+          <div className="flex items-center gap-3">
+            <Button onClick={fetchData} variant="ghost" size="icon" className="h-8 w-8">
+              <RefreshCw className={`h - 3.5 w - 3.5 ${ loading? "animate-spin": "" }`} />
+            </Button>
+          </div>
+        </header>
+
+        <div className="flex-1 space-y-6 overflow-auto p-4 lg:p-6">
+          <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+            <div className="space-y-6 xl:col-span-8">
+              {/* 账号矩阵卡片布局 */}
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900">账号矩阵 (Accounts)</h2>
+                    <p className="text-xs text-slate-500">管理异质化定位的头条媒体账号 (最多 5 个)</p>
+                  </div>
+                  <Button onClick={() => handleRun()} disabled={loading} className="h-8 bg-indigo-600 text-xs hover:bg-indigo-700">
+                    <Play className="mr-2 h-3 w-3" /> 开启轮询
+                  </Button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5">
+                  {Array.from({ length: 5 }).map((_, i) => {
+                    const account = accounts[i];
+                    if (account) {
+                      return (
+                        <Card key={account.name} className="group flex flex-col border-slate-200 bg-white p-4 shadow-none transition-all hover:border-indigo-200 hover:shadow-sm">
+                          <div className="mb-3 flex items-start justify-between">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <h3 className="truncate text-sm font-bold text-slate-900">{account.name}</h3>
+                                <button 
+                                  onClick={() => openEditDialog(account)}
+                                  className="opacity-0 transition-opacity group-hover:opacity-100"
+                                >
+                                  <Settings2 className="h-3 w-3 text-slate-400 hover:text-indigo-600" />
+                                </button>
+                              </div>
+                              <Badge variant="secondary" className="mt-1 border-none bg-slate-100 px-1.5 py-0 text-[10px] font-normal text-slate-500">
+                                {account.config_override?.toutiao_category || "General"}
+                              </Badge>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <button 
+                                onClick={() => handleInitLogin(account.name)}
+                                className="rounded bg-slate-50 p-1 text-slate-400 hover:bg-indigo-50 hover:text-indigo-600"
+                                title="登录/维护状态"
+                              >
+                                <Key className="h-3 w-3" />
+                              </button>
+                              <div className={`h - 2 w - 2 shrink - 0 rounded - full ${ account.enabled ? "bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.6)]" : "bg-slate-300" }`} />
+                            </div>
+                          </div>
+                          
+                          <div className="mt-auto pt-2">
+                            <Button
+                              onClick={() => handleRun(account.name)}
+                              disabled={loading}
+                              variant="outline"
+                              size="sm"
+                              className="h-8 w-full border-indigo-100 text-[11px] font-medium text-indigo-600 hover:bg-indigo-50 hover:text-indigo-700"
+                            >
+                              Run Account
+                            </Button>
+                          </div>
+                        </Card>
+                      );
+                    }
+                    return (
+                      <Card 
+                        key={`empty - ${ i }`} 
+                        onClick={() => i === (accounts.length || 0) && openEditDialog(null)}
+                        className={`flex flex - col items - center justify - center border - dashed border - slate - 200 bg - slate - 50 / 30 p - 4 shadow - none transition - colors ${ i === (accounts.length || 0) ? "cursor-pointer hover:bg-indigo-50/50 hover:border-indigo-200" : ""}`}
+                      >
+                        <div className={`rounded - full p - 2 ${ i === (accounts.length || 0) ? "bg-indigo-100 text-indigo-600" : "bg-slate-100 text-slate-300" } `}>
+                          {i === (accounts.length || 0) ? <Plus className="h-3 w-3" /> : <Zap className="h-3 w-3" />}
+                        </div>
+                        <span className="mt-2 text-[10px] font-medium text-slate-400">
+                          {i === (accounts.length || 0) ? "添加新账号" : "待分配槽位"}
+                        </span>
+                      </Card>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 创作记录 */}
+              <Card className="gap-0 border-slate-200 py-0 shadow-none">
+                <CardHeader className="border-b px-6 py-4">
+                  <CardTitle className="text-base font-semibold">创作记录 (History)</CardTitle>
+                </CardHeader>
+                <CardContent className="p-0">
+                  <ScrollArea className="h-[350px]">
+                    <Table>
+                      <TableBody>
+                        {history.map((item) => (
+                          <TableRow key={item.id} className="border-slate-50 hover:bg-slate-50/50">
+                            <TableCell className="w-[100px] pl-6 text-[10px] text-slate-400">{item.timestamp}</TableCell>
+                            <TableCell className="max-w-[350px] truncate text-sm font-medium">{item.title}</TableCell>
+                            <TableCell className="pr-6 text-right">
+                              <Badge variant="outline" className="border-slate-200 text-[10px] font-normal text-slate-400">
+                                {item.account}
+                              </Badge>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </ScrollArea>
+                </CardContent>
+              </Card>
+            </div>
+
+            {/* 右侧热点栏 */}
+            <div className="xl:col-span-4">
+              <Card className="flex h-full flex-col gap-0 border-slate-200 py-0 shadow-none">
+                <CardHeader className="border-b bg-indigo-50/20 px-6 py-4">
+                  <div className="flex items-center justify-between">
+                    <CardTitle className="text-base font-semibold text-indigo-900">全网热点</CardTitle>
+                    <TrendingUp className="h-4 w-4 text-indigo-600" />
+                  </div>
+                </CardHeader>
+                <CardContent className="flex-1 overflow-hidden p-0">
+                  <ScrollArea className="h-[650px]">
+                    <div className="space-y-1 p-4">
+                      {radarTopics.map((topic, idx) => {
+                        const isExpanded = expandedRadarId === topic.id;
+                        return (
+                          <div key={topic.id} className="overflow-hidden rounded-xl border border-transparent bg-white">
+                            <button
+                              type="button"
+                              onClick={() => setExpandedRadarId(isExpanded ? null : topic.id)}
+                              className="flex w-full items-center gap-3 rounded-xl px-2 py-3 text-left transition-colors hover:bg-slate-50"
+                            >
+                              <span
+                                className={`flex h - 6 w - 6 shrink - 0 items - center justify - center rounded - full text - sm font - bold ${
+      getRankColorClass(
+        idx + 1
+      )
+    } `}
+                              >
+                                {idx + 1}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-[15px] font-medium text-slate-900">{topic.title}</div>
+                              </div>
+                              <div className="shrink-0 text-slate-400">
+                                {isExpanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                              </div>
+                            </button>
+
+                            {isExpanded ? (
+                              <div className="mx-2 mb-2 rounded-lg bg-slate-50 px-4 py-3">
+                                {topic.occurrences.map((occurrence) => (
+                                  <div key={`${ occurrence.channelId } -${ occurrence.rank } `} className="border-b border-slate-200 py-3 last:border-b-0">
+                                    <div className="truncate text-[15px] font-medium text-slate-900">{occurrence.title}</div>
+                                    <div className="mt-1 flex items-center gap-3 text-sm text-slate-500">
+                                      <span>{occurrence.channelName}</span>
+                                      <span>当前第 {occurrence.rank} 位</span>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </ScrollArea>
+                </CardContent>
+              </Card>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
+        <DialogContent className="sm:max-w-[540px]">
+          <DialogHeader>
+            <DialogTitle>{isNewAccount ? "添加账号" : "编辑账号"}</DialogTitle>
+            <DialogDescription>
+              配置账号的主题偏好、运行模式及关键词过滤。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-6 py-4">
+            <div className="grid gap-2">
+              <Label htmlFor="name">账号名称</Label>
+              <Input
+                id="name"
+                disabled={!isNewAccount}
+                value={editingAccount.name}
+                onChange={(e) => setEditingAccount({ ...editingAccount, name: e.target.value })}
+                placeholder="例如：科技号、AI 视角"
+              />
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="category">账号领域 (显示用)</Label>
+              <Input
+                id="category"
+                value={editingAccount.config_override?.toutiao_category}
+                onChange={(e) => setEditingAccount({
+                  ...editingAccount,
+                  config_override: { ...editingAccount.config_override, toutiao_category: e.target.value }
+                })}
+                placeholder="例如：科技, AI, 生活"
+              />
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="keywords">主题关键词 (核心：非该主题不执行)</Label>
+              <Input
+                id="keywords"
+                value={Array.isArray(editingAccount.config_override?.topic_keywords) ? editingAccount.config_override.topic_keywords.join(",") : ""}
+                onChange={(e) => setEditingAccount({
+                  ...editingAccount,
+                  config_override: {
+                    ...editingAccount.config_override,
+                    topic_keywords: e.target.value.split(",").map(s => s.trim()).filter(Boolean)
+                  }
+                })}
+                placeholder="关键词，逗号分隔，如：AI, 大模型, 机器人"
+              />
+              <p className="text-[11px] text-slate-500">抓取热点时，标题必须包含以上任一词汇才会执行。</p>
+            </div>
+            <div className="grid gap-2">
+              <Label className="text-sm font-bold flex items-center gap-2 mb-1">
+                运行模式
+                <Badge variant="outline" className="text-[10px] font-normal text-slate-400">核心配置</Badge>
+              </Label>
+              <div className="grid grid-cols-2 gap-2">
+                <Button
+                  type="button"
+                  variant={editingAccount.mode === "draft" ? "default" : "outline"}
+                  className={`h - 12 flex - col items - center justify - center gap - 0.5 px - 2 ${ editingAccount.mode === "draft" ? "bg-indigo-600 hover:bg-indigo-700" : "border-slate-200" } `}
+                  onClick={() => setEditingAccount({ ...editingAccount, mode: "draft" })}
+                >
+                  <span className="text-sm font-bold">仅存草稿</span>
+                  <span className={`text-[10px] font-normal ${editingAccount.mode === "draft" ? "text-indigo-100" : "text-slate-500"}`}>人工审核模式</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant={editingAccount.mode === "publish" ? "default" : "outline"}
+                  className={`h - 12 flex - col items - center justify - center gap - 0.5 px - 2 ${ editingAccount.mode === "publish" ? "bg-indigo-600 hover:bg-indigo-700" : "border-slate-200" } `}
+                  onClick={() => setEditingAccount({ ...editingAccount, mode: "publish" })}
+                >
+                  <span className="text-sm font-bold">自动发布</span>
+                  <span className={`text-[10px] font-normal ${editingAccount.mode === "publish" ? "text-indigo-100" : "text-slate-500"}`}>全自动流水线</span>
+                </Button>
+              </div>
+            </div>
+            <div className="flex items-center gap-4">
+              <Label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={editingAccount.enabled}
+                  onChange={(e) => setEditingAccount({ ...editingAccount, enabled: e.target.checked })}
+                  className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                />
+                启用该账号              </Label>
+            </div>
+          </div>
+          <DialogFooter className="flex-col sm:flex-col gap-3">
+            <Button onClick={handleSaveAccount} disabled={loading} className="w-full bg-indigo-600 hover:bg-indigo-700">
+              {loading ? "保存中..." : "保存配置"}
+            </Button>
+            {!isNewAccount && (
+              <Button 
+                variant="ghost" 
+                onClick={async () => {
+                  if (confirm(`确定要删除账号 ${editingAccount.name} 吗？`)) {
+                    setLoading(true);
+                    try {
+                      await axios.delete(`${API_BASE}/api/accounts/${editingAccount.name}`);
+                      toast.success("账号已删除");
+                      setIsDialogOpen(false);
+                      void fetchData();
+                    } catch {
+                      toast.error("删除失败");
+                    } finally {
+                      setLoading(false);
+                    }
+                  }
+                }}
+                className="w-full text-rose-500 hover:bg-rose-50 hover:text-rose-600"
+              >
+                删除账号
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Toaster position="top-right" />
+    </div>
+  );
+}

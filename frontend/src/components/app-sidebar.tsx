@@ -1,0 +1,120 @@
+"use client"
+
+import * as React from "react"
+import {
+  FileTextIcon,
+  FlameIcon,
+  LayoutDashboardIcon,
+  LayoutIcon,
+  MessageSquareIcon,
+  PenToolIcon,
+  Settings2Icon,
+  ShieldCheckIcon,
+  UsersIcon,
+} from "lucide-react"
+
+import { NavMain } from "@/components/nav-main"
+import { NavSecondary } from "@/components/nav-secondary"
+import { NavUser } from "@/components/nav-user"
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarHeader,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+} from "@/components/ui/sidebar"
+
+const data = {
+  user: {
+    name: "指挥官",
+    email: "commander@matrix.ai",
+    avatar: "",
+  },
+  navMain: [
+    {
+      title: "首页",
+      url: "/",
+      icon: <LayoutDashboardIcon />,
+    },
+    {
+      title: "热点",
+      url: "/hotspots",
+      icon: <FlameIcon />,
+    },
+    {
+      title: "创作",
+      url: "/create/chat",
+      icon: <MessageSquareIcon />,
+    },
+    {
+      title: "写手",
+      url: "/create/writers",
+      icon: <PenToolIcon />,
+    },
+    {
+      title: "风控治理",
+      url: "/compliance",
+      icon: <ShieldCheckIcon />,
+      items: [
+        {
+          title: "敏感词管理",
+          url: "/compliance/sensitive-rules",
+        },
+        {
+          title: "风控规则",
+          url: "/compliance/risk-rules",
+        },
+        {
+          title: "风险记录",
+          url: "/compliance/risk-hits",
+        },
+        {
+          title: "投诉反馈",
+          url: "/compliance/feedback-management",
+        },
+        {
+          title: "风险溯源",
+          url: "/compliance/trace",
+        },
+      ],
+    },
+  ],
+  navSecondary: [
+    {
+      title: "系统管理",
+      url: "/settings",
+      icon: <Settings2Icon />,
+    },
+  ],
+}
+
+export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
+  return (
+    <Sidebar collapsible="icon" {...props} className="border-r-0 bg-transparent">
+      <SidebarHeader>
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton size="lg">
+              <div className="flex aspect-square size-8 items-center justify-center rounded-lg bg-slate-900 text-white">
+                <div className="size-4 rounded-full border-2 border-white" />
+              </div>
+              <div className="flex flex-col gap-0.5 leading-none">
+                <span className="text-sm font-semibold">媒体矩阵指挥部</span>
+                  <span className="text-[10px] font-medium text-slate-500">Matrix Control Center</span>
+              </div>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarHeader>
+      <SidebarContent>
+        <NavMain items={data.navMain} />
+        <NavSecondary items={data.navSecondary} className="mt-auto" />
+      </SidebarContent>
+      <SidebarFooter>
+        <NavUser user={data.user} />
+      </SidebarFooter>
+    </Sidebar>
+  )
+}

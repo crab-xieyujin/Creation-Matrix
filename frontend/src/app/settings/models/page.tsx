@@ -229,7 +229,7 @@ export default function ModelsPage() {
           </div>
           <div>
             <div className="text-sm font-bold text-slate-500">添加自定义模型</div>
-            <p className="text-xs text-slate-400 mt-1">支持 OpenAI, Claude 等兼容接口</p>
+            <p className="text-xs text-slate-400 mt-1">支持 GLM-4.5 等兼容接口</p>
           </div>
         </button>
       </div>
@@ -256,7 +256,7 @@ export default function ModelsPage() {
                 <div className="space-y-2">
                   <Label className="text-xs font-bold text-slate-500 ml-1">显示名称</Label>
                   <Input 
-                    placeholder="GPT-4 Omni" 
+                    placeholder="GLM-4.5" 
                     value={editingModel.name}
                     onChange={e => setEditingModel({...editingModel, name: e.target.value})}
                     className="h-11 rounded-xl border-slate-200"

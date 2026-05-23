@@ -1,21 +1,17 @@
 "use client"
 
-import { useState, useRef, useEffect, Suspense } from "react"
+import { useState, useRef, useEffect, useMemo, Suspense } from "react"
 import { useSearchParams, useRouter } from "next/navigation"
 import {
   Send,
   Trash2,
-  User,
   Bot,
   ArrowLeft,
   Sparkles,
-  Cpu,
-  MoreVertical,
   Check,
   ChevronDown
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
@@ -29,8 +25,20 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8081"
+
 // ??????????????? API ??
-const ALL_WRITERS = [
+interface Writer {
+  id: number
+  name: string
+  avatar: string
+  direction: string
+  bio?: string
+  systemPrompt: string
+  skills?: string[]
+}
+
+const ALL_WRITERS: Writer[] = [
   {
     id: 1,
     name: "墨染青衣",
@@ -63,13 +71,6 @@ const ALL_WRITERS = [
   }
 ]
 
-const MODELS = [
-  { id: "gemini-1.5-pro", name: "Gemini 1.5 Pro", icon: "G" },
-  { id: "gemini-1.5-flash", name: "Gemini 1.5 Flash", icon: "F" },
-  { id: "gpt-4o", name: "GPT-4o", icon: "🤖" },
-  { id: "claude-3-5-sonnet", name: "Claude 3.5 Sonnet", icon: "🎨" },
-]
-
 interface Message {
   id: string
   role: "user" | "assistant"
@@ -78,29 +79,93 @@ interface Message {
   agentName?: string
 }
 
+interface ModelConfig {
+  id: string
+  name: string
+  provider: string
+  status: string
+}
+
+const createConversationId = () => {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID()
+  }
+  return `conv-${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
+
+const getModelIcon = (provider = "", name = "") => {
+  const label = `${provider} ${name}`.toLowerCase()
+  if (label.includes("智谱") || label.includes("zhipu") || label.includes("glm")) return "智"
+  if (label.includes("doubao") || label.includes("豆包") || label.includes("volc")) return "豆"
+  if (label.includes("openai") || label.includes("gpt")) return "O"
+  if (label.includes("claude") || label.includes("anthropic")) return "C"
+  if (label.includes("gemini") || label.includes("google")) return "G"
+  return "AI"
+}
+
 function ChatContent() {
   const searchParams = useSearchParams()
   const router = useRouter()
   const agentId = searchParams.get("agentId")
 
-  const [selectedAgent, setSelectedAgent] = useState<any>(null)
-  const [selectedModel, setSelectedModel] = useState(MODELS[0])
+  const selectedAgent = useMemo(
+    () => (agentId ? ALL_WRITERS.find((writer) => writer.id.toString() === agentId) ?? null : null),
+    [agentId]
+  )
+  const [models, setModels] = useState<ModelConfig[]>([])
+  const [selectedModel, setSelectedModel] = useState<ModelConfig | null>(null)
+  const [isLoadingModels, setIsLoadingModels] = useState(true)
+  const [conversationId, setConversationId] = useState("")
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState("")
   const [isTyping, setIsTyping] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const conversationStorageKey = useMemo(
+    () => `toutiao:create-chat:${agentId ?? "general"}`,
+    [agentId]
+  )
 
   // 根据 URL 参数初始化 Agent
   useEffect(() => {
-    if (agentId) {
-      const agent = ALL_WRITERS.find(w => w.id.toString() === agentId)
-      if (agent) {
-        setSelectedAgent(agent)
+    let isMounted = true
+
+    const fetchModels = async () => {
+      try {
+        const response = await fetch(`${API_BASE}/api/settings/models`)
+        if (!response.ok) {
+          throw new Error("Failed to load models")
+        }
+        const data = await response.json()
+        const activeModels = Array.isArray(data)
+          ? data.filter((model) => model.status === "active")
+          : []
+        if (!isMounted) return
+        setModels(activeModels)
+        setSelectedModel((current) => {
+          if (current && activeModels.some((model) => model.id === current.id)) {
+            return current
+          }
+          return activeModels[0] ?? null
+        })
+      } catch (error) {
+        console.error("Failed to load models:", error)
+        if (isMounted) {
+          setModels([])
+          setSelectedModel(null)
+        }
+      } finally {
+        if (isMounted) {
+          setIsLoadingModels(false)
+        }
       }
-    } else {
-      setSelectedAgent(null)
     }
-  }, [agentId])
+
+    void fetchModels()
+
+    return () => {
+      isMounted = false
+    }
+  }, [])
 
   // 消息更新后滚动到底部
   useEffect(() => {
@@ -109,8 +174,54 @@ function ChatContent() {
     }
   }, [messages, isTyping])
 
+  useEffect(() => {
+    const loadConversationId = () => {
+      let storedId = window.localStorage.getItem(conversationStorageKey)
+      if (!storedId) {
+        storedId = createConversationId()
+        window.localStorage.setItem(conversationStorageKey, storedId)
+      }
+      setConversationId(storedId)
+    }
+
+    void Promise.resolve().then(loadConversationId)
+  }, [conversationStorageKey])
+
+  useEffect(() => {
+    if (!conversationId) return
+
+    let isMounted = true
+    const fetchConversation = async () => {
+      try {
+        const response = await fetch(`${API_BASE}/api/conversations/${conversationId}/messages`)
+        if (!response.ok) return
+        const data = await response.json()
+        if (!isMounted || !Array.isArray(data.messages)) return
+        setMessages(data.messages.map((message: { role: "user" | "assistant"; content: string; created_at?: string }, index: number) => ({
+          id: `${conversationId}-${index}`,
+          role: message.role,
+          content: message.content,
+          timestamp: message.created_at
+            ? new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+            : "",
+          agentName: message.role === "assistant" ? selectedAgent?.name || "AI 鍔╂墜" : undefined
+        })))
+      } catch (error) {
+        console.error("Failed to load conversation:", error)
+      }
+    }
+
+    void fetchConversation()
+
+    return () => {
+      isMounted = false
+    }
+  }, [conversationId, selectedAgent?.name])
+
 const handleSend = async () => {
   if (!input.trim()) return
+  if (!selectedModel) return
+  if (!conversationId) return
 
   const userMsg: Message = {
     id: Date.now().toString(),
@@ -124,16 +235,13 @@ const handleSend = async () => {
   setIsTyping(true)
 
   try {
-    const response = await fetch("http://localhost:8081/api/agent/chat", {
+    const response = await fetch(`${API_BASE}/api/conversations/${conversationId}/messages`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        messages: [...messages, userMsg].map(m => ({
-          role: m.role,
-          content: m.content
-        })),
+        content: userMsg.content,
         system_prompt: selectedAgent?.systemPrompt || "你是一个专业的内容创作助手。",
         skills: selectedAgent?.skills || [],
         model: selectedModel.id
@@ -154,12 +262,13 @@ const handleSend = async () => {
     } else {
       throw new Error(data.detail || "请求失败")
     }
-  } catch (error: any) {
+  } catch (error) {
     console.error("Chat error:", error)
+    const message = error instanceof Error ? error.message : "请求失败"
     const errorMsg: Message = {
       id: Date.now().toString(),
       role: "assistant",
-      content: `抱歉，通讯中断了：${error.message}`,
+      content: `抱歉，通讯中断了：${message}`,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       agentName: "系统"
     }
@@ -167,6 +276,13 @@ const handleSend = async () => {
   } finally {
     setIsTyping(false)
   }
+}
+
+const handleClearConversation = () => {
+  const nextId = createConversationId()
+  window.localStorage.setItem(conversationStorageKey, nextId)
+  setConversationId(nextId)
+  setMessages([])
 }
 
 return (
@@ -214,7 +330,7 @@ return (
             variant="ghost" 
             size="sm" 
             className="rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 font-bold text-xs gap-2"
-            onClick={() => setMessages([])}
+            onClick={handleClearConversation}
           >
             <Trash2 className="size-3.5" />
             清空对话
@@ -343,26 +459,31 @@ return (
             {/* Model Selector */}
             <DropdownMenu>
               <DropdownMenuTrigger render={
-                <Button variant="ghost" size="sm" className="h-8 gap-2 rounded-xl text-slate-500 hover:bg-white hover:text-violet-600 transition-all font-bold text-xs px-3" />
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={isLoadingModels || models.length === 0}
+                  className="h-8 gap-2 rounded-xl text-slate-500 hover:bg-white hover:text-violet-600 transition-all font-bold text-xs px-3 disabled:opacity-60"
+                />
               }>
-                <span className="text-base">{selectedModel.icon}</span>
-                {selectedModel.name}
+                <span className="text-base">{selectedModel ? getModelIcon(selectedModel.provider, selectedModel.name) : "AI"}</span>
+                {isLoadingModels ? "加载模型..." : selectedModel?.name ?? "暂无可用模型"}
                 <ChevronDown className="size-3 opacity-50" />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="start" className="w-48 rounded-2xl p-1 shadow-xl border-slate-100">
                 <div className="px-2 py-1.5 text-[10px] font-bold text-slate-400 uppercase tracking-wider">选择对话模型</div>
-                {MODELS.map((model) => (
+                {models.map((model) => (
                   <DropdownMenuItem
                     key={model.id}
                     onClick={() => setSelectedModel(model)}
                     className={cn(
                       "rounded-xl gap-2 cursor-pointer py-2 px-3 text-sm font-medium",
-                      selectedModel.id === model.id ? "text-violet-600 bg-violet-50" : "text-slate-600"
+                      selectedModel?.id === model.id ? "text-violet-600 bg-violet-50" : "text-slate-600"
                     )}
                   >
-                    <span className="text-base">{model.icon}</span>
+                    <span className="text-base">{getModelIcon(model.provider, model.name)}</span>
                     <span className="flex-1">{model.name}</span>
-                    {selectedModel.id === model.id && <Check className="size-4" />}
+                    {selectedModel?.id === model.id && <Check className="size-4" />}
                   </DropdownMenuItem>
                 ))}
               </DropdownMenuContent>
@@ -377,7 +498,7 @@ return (
                   : "bg-slate-200 text-slate-400 scale-90"
               )}
               onClick={handleSend}
-              disabled={!input.trim() || isTyping}
+              disabled={!input.trim() || isTyping || !selectedModel}
             >
               <Send className="size-4" />
             </Button>

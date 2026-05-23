@@ -7,6 +7,13 @@ output/
 .browser/
 playwright-report/
 .gemini/
-.vscode/
+.vscode/*
+!.vscode/settings.json
 .idea/
 *.log
+
+# Ignore temporary and user files
+scratch/
+*.zip
+用户协议.txt
+隐私政策.txt

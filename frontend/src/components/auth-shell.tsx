@@ -328,7 +328,7 @@ function BrandPanel() {
         </div>
         <div>
           <div className="text-2xl font-black tracking-tight">媒体矩阵创作 Agent</div>
-          <div className="text-sm font-semibold text-slate-500">Matrix Control Center</div>
+          <div className="text-sm font-semibold text-slate-500">DearClaw</div>
         </div>
       </div>
 
@@ -403,7 +403,7 @@ function FloatingHotspot() {
         <Sparkles className="size-4 text-[#4b32ff]" />
       </div>
       <div className="mb-4 rounded-lg bg-slate-50 p-3">
-        <div className="text-xs font-black">DeepSeek V4 热点追踪</div>
+        <div className="text-xs font-black">GLM-4.5 热点追踪</div>
         <div className="mt-1 text-[10px] font-semibold text-slate-400">实时监控 · 每 1 分钟更新</div>
       </div>
       <div className="space-y-3">

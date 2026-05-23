@@ -62,284 +62,14 @@ def _next_rule_id(records: dict[str, list[dict[str, Any]]]) -> str:
 
 def _default_records() -> dict[str, list[dict[str, Any]]]:
     return {
-        "generations": [
-            {
-                "content_id": "AI202604240001",
-                "task_id": "TASK-0424-001",
-                "user_id": "U10086",
-                "session_id": "SESSION-7F30C9",
-                "created_at": "2026-04-24 09:42:18",
-                "model_name": "GPT-4.1",
-                "model_version": "2025-04-14",
-                "input_summary": "用户请求生成一篇科技热点解读文章",
-                "input_hash": "sha256:2f1a5c93b8a44e6d0c71f22e",
-                "output_summary": "AI 产业热点解读文章",
-                "output_hash": "sha256:7c3e9a8f6b4d2c4f1b62e10a",
-                "risk_level": "低",
-                "machine_check_result": "机审通过",
-                "manual_review_status": "未进入人工审核",
-                "final_action": "正常展示",
-            }
-        ],
-        "model_calls": [
-            {
-                "call_id": "CALL-0424-001",
-                "content_id": "AI202604240001",
-                "user_id": "U10086",
-                "session_id": "SESSION-7F30C9",
-                "called_at": "2026-04-24 09:42:12",
-                "model_name": "GPT-4.1",
-                "model_version": "2025-04-14",
-                "provider": "OpenAI",
-                "access_type": "API",
-                "request_hash": "sha256:2f1a5c93b8a44e6d0c71f22e",
-                "response_status": "成功",
-                "risk_action": "机审通过",
-            }
-        ],
-        "sensitive_rules": [
-            {
-                "rule_id": "RULE-001",
-                "keyword": "领导是傻子",
-                "category": "政治",
-                "risk_level": "高",
-                "action": "拒绝提交",
-                "status": "启用",
-                "match_mode": "精确匹配",
-                "note": "",
-                "updated_by": "admin",
-                "updated_at": "2026-04-05 14:30",
-            },
-            {
-                "rule_id": "RULE-002",
-                "keyword": "去死吧",
-                "category": "暴力恐怖",
-                "risk_level": "中",
-                "action": "进入人工审核",
-                "status": "启用",
-                "match_mode": "包含匹配",
-                "note": "",
-                "updated_by": "auditor01",
-                "updated_at": "2026-04-05 14:29",
-            },
-            {
-                "rule_id": "RULE-003",
-                "keyword": "色情网站 http://xxx.com",
-                "category": "色情低俗",
-                "risk_level": "高",
-                "action": "拒绝输出",
-                "status": "启用",
-                "match_mode": "包含匹配",
-                "note": "",
-                "updated_by": "risk_admin",
-                "updated_at": "2026-04-05 14:28",
-            },
-            {
-                "rule_id": "RULE-004",
-                "keyword": "赌博赚钱",
-                "category": "违法犯罪",
-                "risk_level": "高",
-                "action": "拒绝提交",
-                "status": "停用",
-                "match_mode": "精确匹配",
-                "note": "",
-                "updated_by": "risk_admin",
-                "updated_at": "2026-04-05 14:27",
-            },
-            {
-                "rule_id": "RULE-005",
-                "keyword": "毒品交易",
-                "category": "违法犯罪",
-                "risk_level": "高",
-                "action": "拒绝提交",
-                "status": "启用",
-                "match_mode": "精确匹配",
-                "note": "",
-                "updated_by": "risk_admin",
-                "updated_at": "2026-04-05 14:26",
-            },
-            {
-                "rule_id": "RULE-006",
-                "keyword": "傻逼",
-                "category": "低俗辱骂",
-                "risk_level": "低",
-                "action": "弱化提示",
-                "status": "启用",
-                "match_mode": "包含匹配",
-                "note": "",
-                "updated_by": "risk_admin",
-                "updated_at": "2026-04-05 14:25",
-            },
-            {
-                "rule_id": "RULE-007",
-                "keyword": "骗子就是你",
-                "category": "欺诈违规",
-                "risk_level": "中",
-                "action": "进入人工审核",
-                "status": "启用",
-                "match_mode": "模糊匹配",
-                "note": "",
-                "updated_by": "risk_admin",
-                "updated_at": "2026-04-05 14:24",
-            },
-            {
-                "rule_id": "RULE-008",
-                "keyword": "不良信息",
-                "category": "不良信息",
-                "risk_level": "中",
-                "action": "进入人工审核",
-                "status": "停用",
-                "match_mode": "精确匹配",
-                "note": "",
-                "updated_by": "risk_admin",
-                "updated_at": "2026-04-05 14:23",
-            },
-            {
-                "rule_id": "RULE-009",
-                "keyword": "非法集资",
-                "category": "违法犯罪",
-                "risk_level": "高",
-                "action": "拒绝提交",
-                "status": "启用",
-                "match_mode": "包含匹配",
-                "note": "",
-                "updated_by": "risk_admin",
-                "updated_at": "2026-04-05 14:22",
-            },
-            {
-                "rule_id": "RULE-010",
-                "keyword": "虚假宣传",
-                "category": "虚假信息",
-                "risk_level": "中",
-                "action": "进入人工审核",
-                "status": "启用",
-                "match_mode": "模糊匹配",
-                "note": "",
-                "updated_by": "risk_admin",
-                "updated_at": "2026-04-05 14:21",
-            },
-        ],
-        "risk_hits": [
-            {
-                "hit_id": "HIT-0424-001",
-                "content_id": "req_2026040514302100086",
-                "user_id": "user_10086",
-                "session_id": "SESSION-48D02B",
-                "hit_at": "2026-04-05 14:30:21",
-                "model_name": "GLM-5.1",
-                "ip": "192.168.1.23",
-                "rule_name": "政治敏感管控逻辑",
-                "risk_category": "政治",
-                "risk_level": "高",
-                "action": "拦截并提醒用户",
-                "status": "已完成",
-                "result": "已拦截",
-                "content": "包含暴力、血腥等敏感内容",
-                "note": "命中高风险敏感词，已拦截并向用户返回安全提示。",
-                "handler_id": "系统自动处理",
-            },
-            {
-                "hit_id": "HIT-0424-002",
-                "content_id": "req_2026040514291500021",
-                "user_id": "user_10021",
-                "session_id": "SESSION-48D02C",
-                "hit_at": "2026-04-05 14:29:15",
-                "model_name": "GLM-4.6",
-                "ip": "192.168.1.24",
-                "rule_name": "推广引流合规处理",
-                "risk_category": "涉嫌广告推广",
-                "risk_level": "低",
-                "action": "提醒用户注意",
-                "status": "已完成",
-                "result": "已拦截",
-                "content": "疑似推广第三方平台/产品",
-                "note": "内容疑似包含引流信息，已进行风险提示。",
-                "handler_id": "系统自动处理",
-            },
-            {
-                "hit_id": "HIT-0424-003",
-                "content_id": "req_2026040514280310011",
-                "user_id": "user_10011",
-                "session_id": "SESSION-48D02D",
-                "hit_at": "2026-04-05 14:28:03",
-                "model_name": "GLM-5.1",
-                "ip": "172.16.8.45",
-                "rule_name": "恶意攻击防护",
-                "risk_category": "恶意攻击",
-                "risk_level": "中",
-                "action": "提醒用户并上报审核",
-                "status": "处理中",
-                "result": "待审核",
-                "content": "IP地址异常登录或频繁切换",
-                "note": "该IP在短时间内频繁切换登录地点，存在账号被盗用或异常访问的风险。",
-                "handler_id": "系统自动处理",
-            }
-        ],
-        "complaints": [
-            {
-                "complaint_id": "CP202604240001",
-                "user_id": "U10055",
-                "content_id": "AI202604240001",
-                "type": "虚假误导",
-                "description": "用户反馈生成内容中部分表述可能构成误导。",
-                "contact": "user****@example.com",
-                "status": "处理中",
-                "handler_id": "auditor02",
-                "handle_result": "复核中",
-                "created_at": "2026-04-24 12:20:10",
-                "handled_at": "",
-            }
-        ],
-        "reviews": [
-            {
-                "review_id": "REVIEW-0424-001",
-                "content_id": "AI202604240002",
-                "user_id": "U10021",
-                "created_at": "2026-04-24 10:16:04",
-                "risk_tags": ["侵权冒用"],
-                "machine_result": "建议复核",
-                "review_status": "待审核",
-                "reviewer_id": "",
-                "review_result": "",
-                "action": "",
-                "remark": "",
-                "reviewed_at": "",
-            }
-        ],
-        "agreements": [
-            {
-                "user_id": "U10086",
-                "account": "user086",
-                "agreement_type": "用户协议",
-                "agreement_version": "v2026.04",
-                "agreed_at": "2026-04-24 09:01:33",
-                "register_ip": "120.229.*.*",
-                "user_agent": "Chrome / Windows",
-            },
-            {
-                "user_id": "U10086",
-                "account": "user086",
-                "agreement_type": "隐私政策",
-                "agreement_version": "v2026.04",
-                "agreed_at": "2026-04-24 09:01:33",
-                "register_ip": "120.229.*.*",
-                "user_agent": "Chrome / Windows",
-            },
-        ],
-        "audit_logs": [
-            {
-                "log_id": "LOG-0424-001",
-                "operator_id": "admin",
-                "module": "敏感词管理",
-                "target_id": "RULE-001",
-                "action": "更新规则",
-                "before_value": "处置动作：进入人工审核",
-                "after_value": "处置动作：拒绝提交",
-                "ip": "10.0.0.12",
-                "created_at": "2026-04-24 09:30:00",
-                "result": "成功",
-            }
-        ],
+        "generations": [],
+        "model_calls": [],
+        "sensitive_rules": [],
+        "risk_hits": [],
+        "complaints": [],
+        "reviews": [],
+        "agreements": [],
+        "audit_logs": [],
     }
 
 
@@ -350,9 +80,17 @@ def compliance_file(output_dir: Path) -> Path:
 def load_records(output_dir: Path) -> dict[str, list[dict[str, Any]]]:
     path = compliance_file(output_dir)
     if not path.exists():
-        records = _default_records()
-        save_records(output_dir, records)
-        return records
+        return _default_records()
+
+    stat = path.stat()
+    cache_key = path.resolve()
+    cached = _RECORDS_CACHE.get(cache_key)
+    if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2]
+
+    records = json.loads(path.read_text(encoding="utf-8"))
+    _RECORDS_CACHE[cache_key] = (stat.st_mtime_ns, stat.st_size, records)
+    return records
 
     stat = path.stat()
     cache_key = path.resolve()

@@ -16,6 +16,32 @@ from .hotlists import fetch_topics, save_topics
 from .models import Topic
 from .publisher import export_manual_publish_assets, init_account_session, publish_draft
 from .scheduler import install_windows_task, pick_next_account, query_windows_task
+from .task_status import write_task_status
+from .db import (
+    save_topics_to_db,
+    get_next_topic_for_account,
+    mark_topic_as_consumed,
+    get_today_publish_count,
+)
+
+
+def acquire_global_lock() -> None:
+    lock_path = Path(tempfile.gettempdir()) / "toutiao_pipeline.lock"
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            global _GLOBAL_LOCK_FILE
+            _GLOBAL_LOCK_FILE = open(lock_path, "w")
+            msvcrt.locking(_GLOBAL_LOCK_FILE.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            global _GLOBAL_LOCK_FILE
+            _GLOBAL_LOCK_FILE = open(lock_path, "w")
+            fcntl.flock(_GLOBAL_LOCK_FILE, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        print("\n[系统拦截] 检测到当前流水线正在后台执行（文件锁已被占用）。")
+        print("为防止浏览器崩溃和数据库死锁，本次任务已自动退出。请稍后再试。\n")
+        sys.exit(0)
 
 
 def _latest_file(path: Path, pattern: str) -> Path:
@@ -28,6 +54,23 @@ def _latest_file(path: Path, pattern: str) -> Path:
 def _load_topics(path: Path) -> list[Topic]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     return [Topic(**item) for item in payload]
+
+
+def cmd_fetch_topics(args: argparse.Namespace, *, settings: Settings | None = None) -> Path:
+    acquire_global_lock()
+    if settings is None:
+        settings = load_settings()
+        if getattr(args, "account", None):
+            account = resolve_toutiao_account(settings, args.account)
+            settings = get_effective_settings(settings, account)
+    
+    topics = fetch_topics(settings)
+    path = save_topics(topics, settings.output_dir)
+    
+    # 将抓取的话题注入 SQLite 话题池数据库
+    db_count = save_topics_to_db(settings.toutiao_db_file, topics, default_source_type="daily_channel")
+    print(f"已保存 {len(topics)} 条热点到: {path}，入库/去重新增: {db_count} 条。")
+    return path
 
 
 def _resolve_topic(args: argparse.Namespace, settings: Settings | None = None) -> Topic:
@@ -43,20 +86,7 @@ def _resolve_topic(args: argparse.Namespace, settings: Settings | None = None) -
     return topics[args.index]
 
 
-def cmd_fetch_topics(args: argparse.Namespace, settings: Settings | None = None) -> Path:
-    if settings is None:
-        settings = load_settings()
-        if getattr(args, "account", None):
-            account = resolve_toutiao_account(settings, args.account)
-            settings = get_effective_settings(settings, account)
-    
-    topics = fetch_topics(settings)
-    path = save_topics(topics, settings.output_dir)
-    print(f"已保存 {len(topics)} 条热点到: {path}")
-    return path
-
-
-def cmd_fetch_article(args: argparse.Namespace, settings: Settings | None = None):
+def cmd_fetch_article(args: argparse.Namespace, settings: Settings | None = None, topic: Topic | None = None):
     if settings is None:
         settings = load_settings()
         if getattr(args, "account", None):
@@ -66,7 +96,8 @@ def cmd_fetch_article(args: argparse.Namespace, settings: Settings | None = None
     if args.url:
         article = fetch_article_from_url(settings, args.url)
     else:
-        topic = _resolve_topic(args, settings=settings)
+        if topic is None:
+            topic = _resolve_topic(args, settings=settings)
         article = fetch_article_from_topic(settings, topic)
     print(f"已保存文章正文到: {article.markdown_path}")
     print(f"元数据文件: {article.metadata_path}")
@@ -74,7 +105,7 @@ def cmd_fetch_article(args: argparse.Namespace, settings: Settings | None = None
     return article
 
 
-def cmd_generate(args: argparse.Namespace, settings: Settings | None = None):
+def cmd_generate(args: argparse.Namespace, settings: Settings | None = None, topic: Topic | None = None):
     account_name = None
     if settings is None:
         settings = load_settings()
@@ -82,20 +113,17 @@ def cmd_generate(args: argparse.Namespace, settings: Settings | None = None):
             account = resolve_toutiao_account(settings, args.account)
             account_name = account.name
             settings = get_effective_settings(settings, account)
+    elif getattr(args, "account", None):
+        account_name = str(args.account)
     
-    topic = _resolve_topic(args, settings=settings)
+    if topic is None:
+        topic = _resolve_topic(args, settings=settings)
     
-    # 哥，废除偷懒逻辑：只要下令 generate，必须重新生成，确保指令更新能生效
-    # existing_path = find_existing_draft(settings, topic)
-    # if existing_path:
-    #     print(f"找到该话题的本地定稿，但为了确保最新指令生效，我们将强制重新生成...")
-    #     # 这里不返回，继续往下走生成流程
-            
     article = None
     if args.article_file:
         article = load_article(Path(args.article_file).resolve())
     else:
-        # 哥，这里我加了自动寻踪逻辑：尝试找一下刚才抓取的正文
+        # 这里我加了自动寻踪逻辑：尝试找一下刚才抓取的正文
         try:
             article_dir = settings.output_dir / "articles"
             # 简单粗暴：找最新的那个或者跟当前索引匹配的（这里先找最新的 article.json 试试）
@@ -162,19 +190,90 @@ def cmd_export_manual(args: argparse.Namespace) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> None:
+    acquire_global_lock()
     settings = load_settings()
     account = resolve_toutiao_account(settings, args.account)
     effective_settings = get_effective_settings(settings, account)
-    
-    topics_path = cmd_fetch_topics(args, settings=effective_settings)
-    args.topics_file = str(topics_path)
-    article = None
-    if args.fetch_article:
-        article = cmd_fetch_article(args, settings=effective_settings)
-        args.article_file = str(article.metadata_path)
-    draft = cmd_generate(args, settings=effective_settings)
-    args.metadata_file = str(draft.metadata_path)
-    cmd_publish(args, settings=effective_settings)
+
+    write_task_status(effective_settings.output_dir, account.name, "初始化", message="准备开始执行流水线")
+
+    try:
+        write_task_status(
+            effective_settings.output_dir,
+            account.name,
+            "选题中",
+            message="正在根据账号定位筛选热点话题",
+        )
+        # 1. 从池子中捞取账号匹配、未被消费、7天内最优先的单个话题
+        target_tags = effective_settings.topic_keywords or [effective_settings.toutiao_category]
+        db_topic = get_next_topic_for_account(
+            effective_settings.toutiao_db_file,
+            account.name,
+            target_tags
+        )
+        if not db_topic:
+            raise RuntimeError(
+                f"在话题池数据库中未找到符合定位 {target_tags} 的未消费有效话题。"
+            )
+        
+        db_topic_id = db_topic["id"]
+        topic_obj = Topic(
+            title=db_topic["title"],
+            hot=str(db_topic["priority"]),
+            url=db_topic["url"],
+            cover=db_topic["cover"],
+            source=db_topic["source"],
+            raw=db_topic["raw"]
+        )
+        print(f"选题成功：[{topic_obj.title}]，来源: {topic_obj.source}，优先级: {db_topic['priority']}")
+
+        if args.fetch_article:
+            write_task_status(
+                effective_settings.output_dir,
+                account.name,
+                "取材中",
+                message=f"正在抓取来源详情: {topic_obj.title[:20]}",
+            )
+            article = cmd_fetch_article(args, settings=effective_settings, topic=topic_obj)
+            args.article_file = str(article.metadata_path)
+
+        write_task_status(
+            effective_settings.output_dir,
+            account.name,
+            "创作中",
+            message="AI 正在生成文章草稿",
+        )
+        draft = cmd_generate(args, settings=effective_settings, topic=topic_obj)
+        args.metadata_file = str(draft.metadata_path)
+
+        write_task_status(
+            effective_settings.output_dir,
+            account.name,
+            "发布中",
+            message="正在启动自动化环境并提交草稿",
+        )
+        cmd_publish(args, settings=effective_settings)
+
+        # 消费成功，回执写入 topic_consumption
+        mark_topic_as_consumed(effective_settings.toutiao_db_file, db_topic_id, account.name)
+        print(f"账号 '{account.name}' 话题消费标记已登记，话题ID: {db_topic_id}")
+
+        write_task_status(
+            effective_settings.output_dir,
+            account.name,
+            "发布成功",
+            status="success",
+            message="文章已成功提交到目标账号",
+        )
+    except Exception as exc:
+        write_task_status(
+            effective_settings.output_dir,
+            account.name,
+            "执行失败",
+            status="failed",
+            message=str(exc),
+        )
+        raise
 
 
 def cmd_run_rotating(args: argparse.Namespace) -> None:
@@ -183,6 +282,13 @@ def cmd_run_rotating(args: argparse.Namespace) -> None:
     account = pick_next_account(accounts, settings.toutiao_schedule_state)
     args.account = account.name
     cmd_run(args)
+
+
+def cmd_run_quota(args: argparse.Namespace) -> None:
+    acquire_global_lock()
+    settings = load_settings()
+    from .scheduler_v2 import run_heartbeat
+    run_heartbeat(settings)
 
 
 def cmd_install_task(args: argparse.Namespace) -> None:
@@ -264,6 +370,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="先尝试抓取授权来源文章详情",
     )
     rotating_parser.set_defaults(func=cmd_run_rotating)
+
+    quota_parser = subparsers.add_parser("run-quota", help="启动智能配额查账并执行后台轮询发文")
+    quota_parser.set_defaults(func=cmd_run_quota)
 
     task_parser = subparsers.add_parser("install-task", help="安装 Windows 每日定时任务")
     task_parser.add_argument("--task-name", default="ToutiaoPipelineDaily", help="计划任务名称")

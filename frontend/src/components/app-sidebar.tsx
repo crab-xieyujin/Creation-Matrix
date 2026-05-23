@@ -2,15 +2,13 @@
 
 import * as React from "react"
 import {
-  FileTextIcon,
+  DatabaseIcon,
   FlameIcon,
   LayoutDashboardIcon,
-  LayoutIcon,
   MessageSquareIcon,
   PenToolIcon,
   Settings2Icon,
   ShieldCheckIcon,
-  UsersIcon,
 } from "lucide-react"
 
 import { NavMain } from "@/components/nav-main"
@@ -28,8 +26,8 @@ import {
 
 const data = {
   user: {
-    name: "指挥官",
-    email: "commander@matrix.ai",
+    name: "DearClaw Admin",
+    email: "admin@dearclaw.ai",
     avatar: "",
   },
   navMain: [
@@ -42,6 +40,11 @@ const data = {
       title: "热点",
       url: "/hotspots",
       icon: <FlameIcon />,
+    },
+    {
+      title: "话题池",
+      url: "/topics",
+      icon: <DatabaseIcon />,
     },
     {
       title: "创作",
@@ -101,8 +104,8 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
                 <span className="size-4 rounded-full border-2 border-white" />
               </span>
               <span className="flex flex-col gap-0.5 leading-none">
-                <span className="text-sm font-semibold">媒体矩阵指挥部</span>
-                  <span className="text-[10px] font-medium text-slate-500">Matrix Control Center</span>
+                <span className="text-sm font-semibold">DearClaw</span>
+                <span className="text-[10px] font-medium text-slate-500">AI Command Center</span>
               </span>
             </SidebarMenuButton>
           </SidebarMenuItem>

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import mimetypes
+import re
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from PIL import Image
+from duckduckgo_search import DDGS
 
 from .config import Settings
 from .models import Article, Topic
@@ -50,9 +54,22 @@ def parse_article_html(
     summary = _pick_summary(soup)
     content_root = _pick_content_root(soup)
     body_markdown, body_text = _extract_body(content_root)
-    image_urls = _extract_image_urls(content_root, url)
+    image_urls_raw = _extract_image_urls(content_root, url)
     article_dir = _article_dir(output_dir, title or "article")
-    image_paths = _download_images(image_urls, article_dir / "images", settings)
+    
+    # 核心改进：下载并校验原图
+    image_pairs = _download_images(image_urls_raw, article_dir / "images", settings)
+    
+    # 核心改进：如果原图不足 3 张，启动搜图补位
+    if len(image_pairs) < 3:
+        needed = 3 - len(image_pairs)
+        fallback_paths = _search_fallback_images(title or "热点新闻", needed, article_dir / "images", settings)
+        for p in fallback_paths:
+            # 补位的图我们给它起个虚构的 URL，确保 publisher 能处理
+            image_pairs.append((f"https://fallback.images/{p.name}", p))
+    image_pairs = _dedupe_image_pairs(image_pairs)
+    final_urls = [pair[0] for pair in image_pairs]
+    final_paths = [pair[1] for pair in image_pairs]
 
     markdown_path = article_dir / "article.md"
     metadata_path = article_dir / "article.json"
@@ -66,8 +83,8 @@ def parse_article_html(
                 "summary": summary,
                 "body_markdown": body_markdown,
                 "body_text": body_text,
-                "image_urls": image_urls,
-                "image_paths": [str(path) for path in image_paths],
+                "image_urls": final_urls,
+                "image_paths": [str(path) for path in final_paths],
             },
             ensure_ascii=False,
             indent=2,
@@ -80,8 +97,8 @@ def parse_article_html(
         summary=summary,
         body_markdown=body_markdown,
         body_text=body_text,
-        image_urls=image_urls,
-        image_paths=image_paths,
+        image_urls=final_urls,
+        image_paths=final_paths,
         markdown_path=markdown_path,
         metadata_path=metadata_path,
     )
@@ -178,42 +195,187 @@ def _extract_body(root: BeautifulSoup) -> tuple[str, str]:
 
 def _extract_image_urls(root: BeautifulSoup, base_url: str) -> list[str]:
     image_urls: list[str] = []
-    # 哥，针对头条的图集和长文，我们得把所有可能的图片属性都扫一遍
-    for image in root.find_all("img"):
-        candidate = (
-            image.get("data-src")
-            or image.get("data-lazy-src")
-            or image.get("data-actualsrc")
-            or image.get("src")
-            or image.get("data-original")
-            or ""
-        ).strip()
+    seen: set[str] = set()
+
+    def add_url(candidate: str) -> None:
+        candidate = (candidate or "").strip()
         if not candidate or candidate.startswith("data:image"):
-            continue
-        absolute = urljoin(base_url, candidate)
-        if absolute not in image_urls:
-            image_urls.append(absolute)
+            return
+        for raw in _split_image_candidates(candidate):
+            absolute = urljoin(base_url, raw)
+            if absolute and absolute not in seen:
+                seen.add(absolute)
+                image_urls.append(absolute)
+            cleaned = urljoin(base_url, _clean_image_url(raw))
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                image_urls.append(cleaned)
+
+    # 针对头条的图集和长文，把常见懒加载、srcset 和内联 JSON 里的图片都扫一遍。
+    for image in root.find_all("img"):
+        for attr in (
+            "data-src",
+            "data-lazy-src",
+            "data-actualsrc",
+            "data-original",
+            "data-original-src",
+            "data-img-url",
+            "data-url",
+            "src",
+            "srcset",
+            "data-srcset",
+        ):
+            add_url(image.get(attr, ""))
+
+    for match in re.finditer(
+        r"https?:\\?/\\?/[^'\"\s<>]+?\.(?:jpg|jpeg|png|webp)(?:[^'\"\s<>]*)?",
+        str(root),
+        flags=re.IGNORECASE,
+    ):
+        add_url(match.group(0).replace("\\/", "/"))
     return image_urls
 
 
-def _download_images(image_urls: list[str], images_dir: Path, settings: Settings) -> list[Path]:
-    images_dir.mkdir(parents=True, exist_ok=True)
+def _split_image_candidates(value: str) -> list[str]:
+    if not value:
+        return []
+    if "," not in value:
+        return [value.split()[0]]
+    candidates: list[str] = []
+    for part in value.split(","):
+        item = part.strip().split()[0] if part.strip() else ""
+        if item:
+            candidates.append(item)
+    return candidates
+
+
+def _clean_image_url(url: str) -> str:
+    """剥离 CDN 裁剪参数，获取高清原图"""
+    # 针对头条/字节系 CDN (byteimg.com)
+    if "byteimg.com" in url:
+        # 去掉 ~noop.image 这种后缀及其后面的参数
+        url = re.sub(r"~.*$", "", url)
+        url = re.sub(r"\?.*$", "", url)
+    # 针对通用 CDN 参数 (w=...&h=... 或 image_size=...)
+    url = re.sub(r"[?&](w|h|width|height|image_size|x-oss-process)=[^&]*", "", url)
+    return url
+
+
+def _is_image_suitable(path: Path) -> bool:
+    """校验图片尺寸是否满足头条基本要求 (最小 452x316)"""
+    try:
+        with Image.open(path) as img:
+            width, height = img.size
+            # 头条官方红线：452x316；推荐：672x462
+            if width < 452 or height < 316:
+                print(f"DEBUG: 图片 {path.name} 尺寸太小 ({width}x{height})，已剔除", flush=True)
+                return False
+            # 简单水印检测启发式：如果边缘对比度极其异常（待实现，先做尺寸）
+            return True
+    except Exception as e:
+        print(f"DEBUG: 无法校验图片 {path.name}: {e}", flush=True)
+        return False
+
+
+def _search_fallback_images(query: str, count: int, images_dir: Path, settings: Settings) -> list[Path]:
+    """当原图不足时，从互联网搜索高清大图补位"""
+    print(f"正在为关键词 '{query}' 搜索互联网图片补位...", flush=True)
     downloaded: list[Path] = []
-    for index, image_url in enumerate(image_urls, start=1):
+    try:
+        with DDGS() as ddgs:
+            # 加上 size='large' 权重，增加高清几率
+            results = list(ddgs.images(query, region="wt-wt", safesearch="off", size="Large", max_results=count * 3))
+            
+            for i, res in enumerate(results):
+                if len(downloaded) >= count:
+                    break
+                url = res.get("image")
+                if not url:
+                    continue
+                
+                try:
+                    resp = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+                    resp.raise_for_status()
+                    
+                    suffix = _guess_suffix(url, resp.headers.get("Content-Type", ""))
+                    path = images_dir / f"fallback_{len(downloaded)+1}{suffix}"
+                    path.write_bytes(resp.content)
+                    
+                    if _is_image_suitable(path):
+                        downloaded.append(path.resolve())
+                        print(f"成功获取补位大图: {url[:60]}...", flush=True)
+                    else:
+                        path.unlink(missing_ok=True)
+                except Exception:
+                    continue
+    except Exception as e:
+        print(f"互联网搜图异常: {e}", flush=True)
+    return downloaded
+
+
+def _download_images(image_urls: list[str], images_dir: Path, settings: Settings) -> list[tuple[str, Path]]:
+    images_dir.mkdir(parents=True, exist_ok=True)
+    results: list[tuple[str, Path]] = []
+    
+    # 记录已经处理过的 URL，防止重复下载
+    processed_urls = set()
+    
+    for i, image_url in enumerate(image_urls):
+        if image_url in processed_urls:
+            continue
+        processed_urls.add(image_url)
+        
         try:
             response = requests.get(
                 image_url,
                 timeout=settings.article_timeout_seconds,
-                headers={"User-Agent": "Mozilla/5.0 ToutiaoPipeline/0.1"},
+                headers={
+                    "User-Agent": "Mozilla/5.0 ToutiaoPipeline/0.1",
+                    "Referer": "https://www.toutiao.com/",
+                },
             )
             response.raise_for_status()
-        except requests.RequestException:
+            
+            suffix = _guess_suffix(image_url, response.headers.get("Content-Type", ""))
+            path = images_dir / f"orig_{i+1:02d}{suffix}"
+            path.write_bytes(response.content)
+            
+            # 只有尺寸合格的才留下
+            if _is_image_suitable(path):
+                results.append((image_url, path.resolve()))
+            else:
+                path.unlink(missing_ok=True)
+        except Exception as e:
+            print(f"DEBUG: 下载图片失败 {image_url[:50]}: {e}", flush=True)
             continue
-        suffix = _guess_suffix(image_url, response.headers.get("Content-Type", ""))
-        path = images_dir / f"{index:02d}{suffix}"
-        path.write_bytes(response.content)
-        downloaded.append(path.resolve())
-    return downloaded
+            
+    return results
+
+
+def _dedupe_image_pairs(image_pairs: list[tuple[str, Path]]) -> list[tuple[str, Path]]:
+    results: list[tuple[str, Path]] = []
+    seen_urls: set[str] = set()
+    seen_hashes: set[str] = set()
+    for image_url, path in image_pairs:
+        normalized_url = image_url.strip()
+        if normalized_url in seen_urls:
+            continue
+        content_hash = _image_content_hash(path)
+        if content_hash and content_hash in seen_hashes:
+            print(f"DEBUG: 图片内容重复，已跳过 {path.name}", flush=True)
+            continue
+        seen_urls.add(normalized_url)
+        if content_hash:
+            seen_hashes.add(content_hash)
+        results.append((image_url, path))
+    return results
+
+
+def _image_content_hash(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except Exception:
+        return ""
 
 
 def _guess_suffix(image_url: str, content_type: str) -> str:
@@ -231,7 +393,7 @@ def _article_dir(output_dir: Path, title: str) -> Path:
 
 
 def _should_use_dynamic_page(article: Article, url: str) -> bool:
-    # 哥，如果正文是空的，或者一张图都没薅到，那基本就是碰到懒加载的硬骨头了，必须开动态
+    # 如果正文是空的，或者一张图都没薅到，那基本就是碰到懒加载的硬骨头了，必须开动态
     if not article.body_text.strip() or not article.image_urls:
         return True
     return "toutiao.com/trending/" in url or article.title in {"今日头条", "头条热榜", "未命名文章"}
@@ -259,7 +421,7 @@ def _fetch_article_from_dynamic_page(settings: Settings, url: str) -> Article:
         page.goto(url, wait_until="domcontentloaded", timeout=90_000)
         page.wait_for_timeout(3000)
         
-        # 哥，针对头条的长文大坑：更暴力地寻找并点击“展开全文”
+        # 针对头条的长文大坑：更暴力地寻找并点击“展开全文”
         print("正在尝试暴力破解‘展开全文’...")
         try:
             # 1. 尝试所有可能的文本和 class
@@ -276,11 +438,11 @@ def _fetch_article_from_dynamic_page(settings: Settings, url: str) -> Article:
         except Exception:
             pass
             
-        # 哥，最后截一张“展开后”的实况图，以防万一
+        # 最后截一张“展开后”的实况图，以防万一
         print("记录展开后的页面实况...")
         page.screenshot(path=str(settings.output_dir / "debug-expanded.png"), full_page=False)
             
-        # 哥，核心改进：强制模拟滚动，把懒加载的内容全“骗”出来
+        # 核心改进：强制模拟滚动，把懒加载的内容全“骗”出来
         print("正在深度扫描页面，模拟滚动以加载所有图文内容...")
         try:
             page.evaluate("""
@@ -312,9 +474,22 @@ def _fetch_article_from_dynamic_page(settings: Settings, url: str) -> Article:
 
     soup = BeautifulSoup(html, "html.parser")
     content_root = _pick_content_root(soup)
-    image_urls = _extract_image_urls(content_root, url)
+    image_urls_raw = _extract_image_urls(content_root, url)
     article_dir = _article_dir(settings.output_dir, title or "article")
-    image_paths = _download_images(image_urls, article_dir / "images", settings)
+    
+    # 核心改进：下载并校验原图
+    image_pairs = _download_images(image_urls_raw, article_dir / "images", settings)
+    
+    # 核心改进：补位逻辑
+    if len(image_pairs) < 3:
+        needed = 3 - len(image_pairs)
+        fallback_paths = _search_fallback_images(title or "热点新闻", needed, article_dir / "images", settings)
+        for p in fallback_paths:
+            image_pairs.append((f"https://fallback.images/{p.name}", p))
+            
+    image_pairs = _dedupe_image_pairs(image_pairs)
+    final_urls = [pair[0] for pair in image_pairs]
+    final_paths = [pair[1] for pair in image_pairs]
     summary, body_markdown, body_text = _extract_dynamic_text(title, visible_text)
 
     markdown_path = article_dir / "article.md"
@@ -329,8 +504,8 @@ def _fetch_article_from_dynamic_page(settings: Settings, url: str) -> Article:
                 "summary": summary,
                 "body_markdown": body_markdown,
                 "body_text": body_text,
-                "image_urls": image_urls,
-                "image_paths": [str(path) for path in image_paths],
+                "image_urls": final_urls,
+                "image_paths": [str(path) for path in final_paths],
             },
             ensure_ascii=False,
             indent=2,
@@ -343,8 +518,8 @@ def _fetch_article_from_dynamic_page(settings: Settings, url: str) -> Article:
         summary=summary,
         body_markdown=body_markdown,
         body_text=body_text,
-        image_urls=image_urls,
-        image_paths=image_paths,
+        image_urls=final_urls,
+        image_paths=final_paths,
         markdown_path=markdown_path,
         metadata_path=metadata_path,
     )

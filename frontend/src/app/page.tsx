@@ -39,6 +39,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Tabs,
+  TabsList,
+  TabsTrigger,
+} from "@/components/ui/tabs";
 import { toast } from "sonner";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8081";
@@ -96,7 +101,7 @@ const normalizeTopicTitle = (title: string) =>
     .toLowerCase()
     .replace(/[【】[\]（）()《》“”"'‘’：:；;。!！，,？?。\-\s]/g, "")
     .replace(/[0-9１２３４５６７８９０]/g, "")
-      .replace(/今日|最新|回应|现场|热搜|热点|当前|榜单|突发|官方|曝光|热议/g, "");
+    .replace(/今日|最新|回应|现场|热搜|热点|当前|榜单|突发|官方|曝光|热议/g, "");
 
 const toChars = (value: string) => new Set(value.split(""));
 
@@ -261,6 +266,14 @@ const getRankColorClass = (rank: number) => {
   return "bg-transparent text-slate-700";
 };
 
+type TaskStatus = {
+  account_name: string;
+  step: string;
+  status: string;
+  message: string;
+  updated_at: string;
+};
+
 export default function Dashboard() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
@@ -269,6 +282,12 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(false);
   const [expandedRadarId, setExpandedRadarId] = useState<string | null>(null);
   const [hasInitializedRadar, setHasInitializedRadar] = useState(false);
+  
+  // 运行中的任务状态
+  const [runningTasks, setRunningTasks] = useState<Record<string, TaskStatus>>({});
+  
+  // 历史记录 Tab 过滤
+  const [activeTab, setActiveTab] = useState("all");
 
   // 账号编辑状态
   const [isDialogOpen, setIsDialogOpen] = useState(false);
@@ -284,6 +303,11 @@ export default function Dashboard() {
   const [isNewAccount, setIsNewAccount] = useState(false);
 
   const radarTopics = useMemo(() => aggregateHotspots(hotspotChannels, hotspotData), [hotspotChannels, hotspotData]);
+
+  const filteredHistory = useMemo(() => {
+    if (activeTab === "all") return history;
+    return history.filter(item => item.account === activeTab);
+  }, [history, activeTab]);
 
   async function fetchData() {
     setLoading(true);
@@ -324,24 +348,81 @@ export default function Dashboard() {
   const handleRun = async (accountName: string | null = null, index: number = 0) => {
     setLoading(true);
     try {
-      await axios.post(`${API_BASE}/api/run`, { account_name: accountName, index });
-      toast.success(accountName ? `账号 ${accountName} 已启动任务` : "轮询任务已启动");
-    } catch {
-      toast.error("任务启动失败");
+      const res = await axios.post<{ account_name: string }>(`${API_BASE}/api/run`, { account_name: accountName, index });
+      const targetName = res.data.account_name;
+      
+      toast.success(`账号 ${targetName} 任务已发起`);
+      
+      // 开始追踪
+      startTrackingTask(targetName);
+    } catch (error: any) {
+      const msg = error.response?.data?.detail || "任务启动失败";
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
   };
 
+  const startTrackingTask = (accountName: string) => {
+    // 初始状态
+    setRunningTasks(prev => ({
+      ...prev,
+      [accountName]: {
+        account_name: accountName,
+        step: "启动中",
+        status: "running",
+        message: "正在连接后端...",
+        updated_at: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      }
+    }));
+
+    const poll = async () => {
+      try {
+        const res = await axios.get<TaskStatus>(`${API_BASE}/api/tasks/status/${accountName}`);
+        const status = res.data;
+        
+        setRunningTasks(prev => ({
+          ...prev,
+          [accountName]: { ...status, account_name: accountName }
+        }));
+
+        if (status.status === "success" || status.status === "failed") {
+          // 15秒后自动清理
+          setTimeout(() => {
+            setRunningTasks(prev => {
+              const next = { ...prev };
+              delete next[accountName];
+              return next;
+            });
+            // 任务成功后自动刷新历史记录
+            if (status.status === "success") {
+              fetchData();
+            }
+          }, 15000);
+          return; // 停止轮询
+        }
+
+        // 继续轮询
+        setTimeout(poll, 2000);
+      } catch (err) {
+        console.error("Polling failed", err);
+        setTimeout(poll, 5000); // 出错则减缓频率
+      }
+    };
+
+    void poll();
+  };
+
   const handleSaveAccount = async () => {
     setLoading(true);
     try {
-      await axios.post(`${ API_BASE } / api / accounts`, editingAccount);
+      await axios.post(`${API_BASE}/api/accounts`, editingAccount);
       toast.success(isNewAccount ? "账号已添加" : "账号配置已更新");
       setIsDialogOpen(false);
       void fetchData();
-    } catch {
-      toast.error("保存失败");
+    } catch (error: any) {
+      const msg = error.response?.data?.detail || "保存失败";
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -349,10 +430,11 @@ export default function Dashboard() {
 
   const handleInitLogin = async (name: string) => {
     try {
-      await axios.post(`${ API_BASE } / api / init - login / ${ name }`);
+      await axios.post(`${API_BASE}/api/init-login/${name}`);
       toast.info("登录窗口已启动，请在后台控制台完成登录");
-    } catch {
-      toast.error("启动登录失败");
+    } catch (error: any) {
+      const msg = error.response?.data?.detail || "启动登录失败";
+      toast.error(msg);
     }
   };
 
@@ -393,7 +475,7 @@ export default function Dashboard() {
           </div>
           <div className="flex items-center gap-3">
             <Button onClick={fetchData} variant="ghost" size="icon" className="h-8 w-8">
-              <RefreshCw className={`h - 3.5 w - 3.5 ${ loading? "animate-spin": "" }`} />
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             </Button>
           </div>
         </header>
@@ -423,7 +505,7 @@ export default function Dashboard() {
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5">
                                 <h3 className="truncate text-sm font-bold text-slate-900">{account.name}</h3>
-                                <button 
+                                <button
                                   onClick={() => openEditDialog(account)}
                                   className="opacity-0 transition-opacity group-hover:opacity-100"
                                 >
@@ -435,17 +517,17 @@ export default function Dashboard() {
                               </Badge>
                             </div>
                             <div className="flex items-center gap-2">
-                              <button 
+                              <button
                                 onClick={() => handleInitLogin(account.name)}
                                 className="rounded bg-slate-50 p-1 text-slate-400 hover:bg-indigo-50 hover:text-indigo-600"
                                 title="登录/维护状态"
                               >
                                 <Key className="h-3 w-3" />
                               </button>
-                              <div className={`h - 2 w - 2 shrink - 0 rounded - full ${ account.enabled ? "bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.6)]" : "bg-slate-300" }`} />
+                              <div className={`h-2 w-2 shrink-0 rounded-full ${account.enabled ? "bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.6)]" : "bg-slate-300"}`} />
                             </div>
                           </div>
-                          
+
                           <div className="mt-auto pt-2">
                             <Button
                               onClick={() => handleRun(account.name)}
@@ -461,12 +543,12 @@ export default function Dashboard() {
                       );
                     }
                     return (
-                      <Card 
-                        key={`empty - ${ i }`} 
+                      <Card
+                        key={`empty-${i}`}
                         onClick={() => i === (accounts.length || 0) && openEditDialog(null)}
-                        className={`flex flex - col items - center justify - center border - dashed border - slate - 200 bg - slate - 50 / 30 p - 4 shadow - none transition - colors ${ i === (accounts.length || 0) ? "cursor-pointer hover:bg-indigo-50/50 hover:border-indigo-200" : ""}`}
+                        className={`flex flex-col items-center justify-center border-dashed border-slate-200 bg-slate-50/30 p-4 shadow-none transition-colors ${i === (accounts.length || 0) ? "cursor-pointer hover:bg-indigo-50/50 hover:border-indigo-200" : ""}`}
                       >
-                        <div className={`rounded - full p - 2 ${ i === (accounts.length || 0) ? "bg-indigo-100 text-indigo-600" : "bg-slate-100 text-slate-300" } `}>
+                        <div className={`rounded-full p-2 ${i === (accounts.length || 0) ? "bg-indigo-100 text-indigo-600" : "bg-slate-100 text-slate-300"} `}>
                           {i === (accounts.length || 0) ? <Plus className="h-3 w-3" /> : <Zap className="h-3 w-3" />}
                         </div>
                         <span className="mt-2 text-[10px] font-medium text-slate-400">
@@ -480,17 +562,27 @@ export default function Dashboard() {
 
               {/* 创作记录 */}
               <Card className="gap-0 border-slate-200 py-0 shadow-none">
-                <CardHeader className="border-b px-6 py-4">
+                <CardHeader className="border-b px-6 py-4 flex-row items-center justify-between space-y-0">
                   <CardTitle className="text-base font-semibold">创作记录 (History)</CardTitle>
+                  <Tabs value={activeTab} onValueChange={setActiveTab} className="w-auto">
+                    <TabsList className="bg-slate-100/50 h-8">
+                      <TabsTrigger value="all" className="text-[10px] h-7 px-3">全部</TabsTrigger>
+                      {accounts.map(acc => (
+                        <TabsTrigger key={acc.name} value={acc.name} className="text-[10px] h-7 px-3">
+                          {acc.name}
+                        </TabsTrigger>
+                      ))}
+                    </TabsList>
+                  </Tabs>
                 </CardHeader>
                 <CardContent className="p-0">
-                  <ScrollArea className="h-[350px]">
+                  <ScrollArea className="h-[500px]">
                     <Table>
                       <TableBody>
-                        {history.map((item) => (
+                        {filteredHistory.map((item) => (
                           <TableRow key={item.id} className="border-slate-50 hover:bg-slate-50/50">
-                            <TableCell className="w-[100px] pl-6 text-[10px] text-slate-400">{item.timestamp}</TableCell>
-                            <TableCell className="max-w-[350px] truncate text-sm font-medium">{item.title}</TableCell>
+                            <TableCell className="w-[100px] pl-6 text-[10px] text-slate-400 font-mono">{item.timestamp}</TableCell>
+                            <TableCell className="max-w-[400px] truncate text-sm font-medium">{item.title}</TableCell>
                             <TableCell className="pr-6 text-right">
                               <Badge variant="outline" className="border-slate-200 text-[10px] font-normal text-slate-400">
                                 {item.account}
@@ -527,11 +619,10 @@ export default function Dashboard() {
                               className="flex w-full items-center gap-3 rounded-xl px-2 py-3 text-left transition-colors hover:bg-slate-50"
                             >
                               <span
-                                className={`flex h - 6 w - 6 shrink - 0 items - center justify - center rounded - full text - sm font - bold ${
-      getRankColorClass(
-        idx + 1
-      )
-    } `}
+                                className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-sm font-bold ${getRankColorClass(
+                                  idx + 1
+                                )
+                                  } `}
                               >
                                 {idx + 1}
                               </span>
@@ -546,7 +637,7 @@ export default function Dashboard() {
                             {isExpanded ? (
                               <div className="mx-2 mb-2 rounded-lg bg-slate-50 px-4 py-3">
                                 {topic.occurrences.map((occurrence) => (
-                                  <div key={`${ occurrence.channelId } -${ occurrence.rank } `} className="border-b border-slate-200 py-3 last:border-b-0">
+                                  <div key={`${occurrence.channelId} -${occurrence.rank} `} className="border-b border-slate-200 py-3 last:border-b-0">
                                     <div className="truncate text-[15px] font-medium text-slate-900">{occurrence.title}</div>
                                     <div className="mt-1 flex items-center gap-3 text-sm text-slate-500">
                                       <span>{occurrence.channelName}</span>
@@ -600,7 +691,7 @@ export default function Dashboard() {
               />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="keywords">主题关键词 (核心：非该主题不执行)</Label>
+              <Label htmlFor="keywords">账号定位 / 话题描述 (AI 语义匹配)</Label>
               <Input
                 id="keywords"
                 value={Array.isArray(editingAccount.config_override?.topic_keywords) ? editingAccount.config_override.topic_keywords.join(",") : ""}
@@ -611,9 +702,9 @@ export default function Dashboard() {
                     topic_keywords: e.target.value.split(",").map(s => s.trim()).filter(Boolean)
                   }
                 })}
-                placeholder="关键词，逗号分隔，如：AI, 大模型, 机器人"
+                placeholder="例如：人工智能, 科技创新, 数码评测"
               />
-              <p className="text-[11px] text-slate-500">抓取热点时，标题必须包含以上任一词汇才会执行。</p>
+              <p className="text-[11px] text-slate-500">支持语义匹配。可填话题方向，AI 会自动识别相关热点（如 AI 模型会自动关联到 AI 话题）。</p>
             </div>
             <div className="grid gap-2">
               <Label className="text-sm font-bold flex items-center gap-2 mb-1">
@@ -624,7 +715,7 @@ export default function Dashboard() {
                 <Button
                   type="button"
                   variant={editingAccount.mode === "draft" ? "default" : "outline"}
-                  className={`h - 12 flex - col items - center justify - center gap - 0.5 px - 2 ${ editingAccount.mode === "draft" ? "bg-indigo-600 hover:bg-indigo-700" : "border-slate-200" } `}
+                  className={`h-12 flex-col items-center justify-center gap-0.5 px-2 ${editingAccount.mode === "draft" ? "bg-indigo-600 hover:bg-indigo-700" : "border-slate-200"} `}
                   onClick={() => setEditingAccount({ ...editingAccount, mode: "draft" })}
                 >
                   <span className="text-sm font-bold">仅存草稿</span>
@@ -633,7 +724,7 @@ export default function Dashboard() {
                 <Button
                   type="button"
                   variant={editingAccount.mode === "publish" ? "default" : "outline"}
-                  className={`h - 12 flex - col items - center justify - center gap - 0.5 px - 2 ${ editingAccount.mode === "publish" ? "bg-indigo-600 hover:bg-indigo-700" : "border-slate-200" } `}
+                  className={`h-12 flex-col items-center justify-center gap-0.5 px-2 ${editingAccount.mode === "publish" ? "bg-indigo-600 hover:bg-indigo-700" : "border-slate-200"} `}
                   onClick={() => setEditingAccount({ ...editingAccount, mode: "publish" })}
                 >
                   <span className="text-sm font-bold">自动发布</span>
@@ -657,8 +748,8 @@ export default function Dashboard() {
               {loading ? "保存中..." : "保存配置"}
             </Button>
             {!isNewAccount && (
-              <Button 
-                variant="ghost" 
+              <Button
+                variant="ghost"
                 onClick={async () => {
                   if (confirm(`确定要删除账号 ${editingAccount.name} 吗？`)) {
                     setLoading(true);
@@ -684,6 +775,47 @@ export default function Dashboard() {
       </Dialog>
 
       <Toaster position="top-right" />
+
+      {/* 实时任务进度面板 */}
+      {Object.keys(runningTasks).length > 0 && (
+        <div className="fixed bottom-6 right-6 z-50 flex flex-col gap-3 max-w-sm w-full animate-in fade-in slide-in-from-right-4 duration-300">
+          {Object.values(runningTasks).map((task) => (
+            <Card key={task.account_name} className="overflow-hidden border-indigo-100 bg-white/95 shadow-xl backdrop-blur-md">
+              <CardHeader className="bg-slate-50/50 px-4 py-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <div className={`h-1.5 w-1.5 rounded-full ${task.status === "failed" ? "bg-rose-500" : task.status === "success" ? "bg-green-500" : "bg-indigo-500 animate-pulse"}`} />
+                    <span className="text-xs font-bold text-slate-700">{task.account_name}</span>
+                  </div>
+                  <span className="text-[10px] text-slate-400">{task.updated_at}</span>
+                </div>
+              </CardHeader>
+              <CardContent className="px-4 py-3">
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-sm font-semibold text-indigo-600">{task.step}</span>
+                  {task.status === "running" && (
+                    <RefreshCw className="h-3 w-3 animate-spin text-indigo-400" />
+                  )}
+                </div>
+                <p className="text-xs text-slate-500 leading-relaxed line-clamp-2">
+                  {task.message}
+                </p>
+                {task.status === "success" && (
+                  <div className="mt-2 flex items-center gap-1.5 text-[10px] text-green-600 font-medium">
+                    <div className="rounded-full bg-green-100 p-0.5"><Plus className="h-2.5 w-2.5 rotate-45" /></div>
+                    执行已圆满完成
+                  </div>
+                )}
+                {task.status === "failed" && (
+                  <div className="mt-2 text-[10px] text-rose-500 font-medium">
+                    ⚠️ 遇到错误，请检查日志
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

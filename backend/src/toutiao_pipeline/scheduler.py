@@ -7,7 +7,11 @@ from pathlib import Path
 from .config import ToutiaoAccount
 
 
-def pick_next_account(accounts: dict[str, ToutiaoAccount], state_path: Path) -> ToutiaoAccount:
+def pick_next_account(
+    accounts: dict[str, ToutiaoAccount],
+    state_path: Path,
+    persist: bool = True,
+) -> ToutiaoAccount:
     enabled = [accounts[name] for name in sorted(accounts) if accounts[name].enabled]
     if not enabled:
         raise RuntimeError("没有可用于轮询的启用账号。")
@@ -29,10 +33,11 @@ def pick_next_account(accounts: dict[str, ToutiaoAccount], state_path: Path) -> 
     else:
         selected = enabled[0]
 
-    state_path.write_text(
-        json.dumps({"last_account": selected.name}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    if persist:
+        state_path.write_text(
+            json.dumps({"last_account": selected.name}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     return selected
 
 

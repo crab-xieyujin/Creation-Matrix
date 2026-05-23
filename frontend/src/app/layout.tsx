@@ -18,8 +18,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "媒体矩阵指挥部",
-  description: "基于 AI 的全媒体矩阵自动化控制台",
+  title: "DearClaw",
+  description: "DearClaw AI content operations console",
 };
 
 export default function RootLayout({
@@ -31,6 +31,7 @@ export default function RootLayout({
     <html
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+      suppressHydrationWarning
     >
       <body className="min-h-full flex flex-col">
         <TooltipProvider>

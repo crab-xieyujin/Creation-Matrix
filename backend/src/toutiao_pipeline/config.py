@@ -47,6 +47,9 @@ class Settings:
     toutiao_category: str
     toutiao_default_tags: list[str]
     toutiao_schedule_state: Path
+    toutiao_db_file: Path
+    image_style_modifier: str
+    image_generate_model: str
 
 
 @dataclass(slots=True)
@@ -103,6 +106,14 @@ def load_settings() -> Settings:
         toutiao_schedule_state=Path(
             os.getenv("TOUTIAO_SCHEDULE_STATE", "output/scheduler/rotation_state.json")
         ).resolve(),
+        toutiao_db_file=Path(
+            os.getenv("TOUTIAO_DB_FILE", "output/toutiao.db")
+        ).resolve(),
+        image_style_modifier=os.getenv(
+            "IMAGE_STYLE_MODIFIER",
+            "3D render, minimalist tech style, claymation texture, octane render, trending on artstation, studio lighting"
+        ).strip(),
+        image_generate_model=os.getenv("IMAGE_GENERATE_MODEL", "dall-e-3").strip(),
     )
 
 

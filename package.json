@@ -3,9 +3,11 @@
   "version": "1.0.0",
   "description": "头条矩阵控制中心 - 全栈自动化平台",
   "scripts": {
-    "dev:backend": "python backend/run_api.py",
+    "dev:backend": "python -X utf8 backend/run_api.py",
     "dev:frontend": "cd frontend && npm run dev",
-    "dev": "npx concurrently \"npm run dev:backend\" \"npm run dev:frontend\"",
+    "dev:auto": "python -X utf8 scripts/auto_loop.py",
+    "dev": "npx concurrently \"npm run dev:backend\" \"npm run dev:frontend\" \"npm run dev:auto\"",
+    "check:encoding": "python -X utf8 scripts/check_encoding.py",
     "install:all": "pip install -e ./backend && cd frontend && npm install"
   },
   "dependencies": {

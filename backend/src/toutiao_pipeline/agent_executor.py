@@ -2,14 +2,22 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List
 
 import requests
+from requests import Response
 
+from .ai_label import ensure_ai_visible_label_markdown
 from .config import Settings
 from .settings_manager import SettingsManager
 
 logger = logging.getLogger(__name__)
+
+
+class AgentChatError(RuntimeError):
+    """Raised when the upstream model service cannot complete a chat request."""
+
 
 class AgentExecutor:
     def __init__(self, settings: Settings):
@@ -19,15 +27,17 @@ class AgentExecutor:
         self.base_url = settings.openai_base_url
         self.model = settings.openai_model
 
-    def chat(self, messages: List[Dict[str, str]], system_prompt: str, skills: List[str], model_override: str | None = None) -> str:
-        """
-        处理 Agent 对话逻辑。
-        """
+    def chat(
+        self,
+        messages: List[Dict[str, str]],
+        system_prompt: str,
+        skills: List[str],
+        model_override: str | None = None,
+    ) -> str:
         api_key = self.api_key
         base_url = self.base_url
         target_model = self.model
 
-        # 如果指定了模型 ID，尝试从持久化配置中加载
         if model_override:
             persisted_model = self.settings_mgr.get_model_by_id(model_override)
             if persisted_model:
@@ -35,140 +45,159 @@ class AgentExecutor:
                 base_url = persisted_model.get("baseUrl", base_url)
                 target_model = persisted_model.get("name", target_model)
             else:
-                # 如果找不到，直接当作模型名称使用（向下兼容）
                 target_model = model_override
 
-        # 1. 组装消息列表
-        full_messages = []
+        full_messages: List[Dict[str, Any]] = []
         if system_prompt:
             full_messages.append({"role": "system", "content": system_prompt})
-        
         full_messages.extend(messages)
 
-        # 2. 定义工具 (Skills)
-        tools = self._get_tools_definition(skills)
-
-        # 3. 发送请求
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
-        
-        payload = {
+        payload: Dict[str, Any] = {
             "model": target_model,
             "messages": full_messages,
         }
-        
-        # 如果有技能且模型支持工具，则带上工具定义
+
+        tools = self._get_tools_definition(skills)
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
 
         try:
-            response = requests.post(
-                f"{base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-                timeout=60
-            )
+            response = self._post_chat_completion(base_url, headers, payload)
             response.raise_for_status()
             res_data = response.json()
-            
-            # 处理回复
-            choice = res_data["choices"][0]
-            message = choice["message"]
-            
-            # 如果 AI 想调用工具
-            if message.get("tool_calls"):
-                return self._handle_tool_calls(message["tool_calls"], full_messages, headers, base_url, target_model)
-            
-            return message.get("content", "")
+            message = res_data["choices"][0]["message"]
 
-        except Exception as e:
-            logger.error(f"Agent chat failed: {e}")
-            return f"Agent 暂时掉线了：{str(e)}"
+            if message.get("tool_calls"):
+                return self._handle_tool_calls(
+                    message["tool_calls"],
+                    full_messages,
+                    headers,
+                    base_url,
+                    target_model,
+                )
+
+            return ensure_ai_visible_label_markdown(message.get("content", ""))
+        except AgentChatError:
+            raise
+        except requests.HTTPError as exc:
+            logger.exception("Agent chat HTTP error")
+            status = exc.response.status_code if exc.response is not None else "unknown"
+            raise AgentChatError(f"模型服务返回异常（HTTP {status}），请稍后重试或检查模型配置。") from exc
+        except Exception as exc:
+            logger.exception("Agent chat failed")
+            raise AgentChatError(f"Agent 调用失败：{exc}") from exc
+
+    def _post_chat_completion(self, base_url: str, headers: Dict[str, str], payload: Dict[str, Any]) -> Response:
+        url = f"{base_url.rstrip('/')}/chat/completions"
+        read_timeout = max(int(getattr(self.settings, "openai_timeout_seconds", 120) or 120), 60)
+        timeout = (10, read_timeout)
+        attempts = 2
+
+        for attempt in range(1, attempts + 1):
+            try:
+                return requests.post(url, headers=headers, json=payload, timeout=timeout)
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                logger.warning(
+                    "Agent chat request failed on attempt %s/%s: %s",
+                    attempt,
+                    attempts,
+                    exc,
+                )
+                if attempt >= attempts:
+                    raise AgentChatError(
+                        f"模型服务请求超时或网络不可达（已重试 {attempts} 次，读超时 {read_timeout}s）。"
+                        "请稍后重试；如果持续出现，请检查 open.bigmodel.cn 网络连通性或调高 OPENAI_TIMEOUT_SECONDS。"
+                    ) from exc
+                time.sleep(1.5 * attempt)
+
+        raise AgentChatError("模型服务请求失败，请稍后重试。")
 
     def _get_tools_definition(self, skills: List[str]) -> List[Dict[str, Any]]:
-        """
-        根据勾选的技能返回 OpenAI 格式的工具定义。
-        """
-        tools = []
+        tools: List[Dict[str, Any]] = []
         if "search" in skills:
-            tools.append({
-                "type": "function",
-                "function": {
-                    "name": "web_search",
-                    "description": "搜索互联网获取实时资讯、新闻或深度背景信息。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "description": "搜索关键词"}
+            tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "web_search",
+                        "description": "Search the web for timely background information.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string", "description": "Search keywords"},
+                            },
+                            "required": ["query"],
                         },
-                        "required": ["query"]
-                    }
+                    },
                 }
-            })
-        
+            )
+
         if "draw" in skills:
-            tools.append({
-                "type": "function",
-                "function": {
-                    "name": "generate_image",
-                    "description": "根据描述生成高质量的图片素材。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "prompt": {"type": "string", "description": "图片描述词"}
+            tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "generate_image",
+                        "description": "Generate an image asset from a prompt.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "prompt": {"type": "string", "description": "Image prompt"},
+                            },
+                            "required": ["prompt"],
                         },
-                        "required": ["prompt"]
-                    }
+                    },
                 }
-            })
-            
+            )
+
         return tools
 
-    def _handle_tool_calls(self, tool_calls: List[Any], messages: List[Dict[str, str]], headers: Dict[str, str], base_url: str, target_model: str) -> str:
-        """
-        执行工具调用并返回最终结果。
-        """
-        # 哥，先把 AI 的工具调用意图存进上下文
-        messages.append({
-            "role": "assistant",
-            "tool_calls": tool_calls
-        })
-        
+    def _handle_tool_calls(
+        self,
+        tool_calls: List[Any],
+        messages: List[Dict[str, Any]],
+        headers: Dict[str, str],
+        base_url: str,
+        target_model: str,
+    ) -> str:
+        messages.append(
+            {
+                "role": "assistant",
+                "tool_calls": tool_calls,
+            }
+        )
+
         for tool_call in tool_calls:
             func_name = tool_call["function"]["name"]
             arguments = json.loads(tool_call["function"]["arguments"])
-            
-            # 执行模拟技能
+
             result = ""
             if func_name == "web_search":
-                query = arguments.get("query")
-                result = f"【搜索结果：关于 {query} 的最新资讯显示...（此处为模拟数据）】"
+                query = arguments.get("query", "")
+                result = f"[Search result mock] Latest background information about {query}."
             elif func_name == "generate_image":
-                prompt = arguments.get("prompt")
-                result = f"【已生成图片：[IMAGE_URL_PLACEHOLDER] 描述：{prompt}】"
-            
-            # 将工具执行结果存进上下文
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call["id"],
-                "name": func_name,
-                "content": result
-            })
+                prompt = arguments.get("prompt", "")
+                result = f"[Generated image mock] IMAGE_URL_PLACEHOLDER, prompt: {prompt}"
 
-        # 再次请求 AI 整合结果
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call["id"],
+                    "name": func_name,
+                    "content": result,
+                }
+            )
+
         payload = {
             "model": target_model,
             "messages": messages,
         }
-        
-        response = requests.post(
-            f"{base_url}/chat/completions",
-            headers=headers,
-            json=payload,
-            timeout=60
-        )
+
+        response = self._post_chat_completion(base_url, headers, payload)
         response.raise_for_status()
-        return response.json()["choices"][0]["message"]["content"]
+        return ensure_ai_visible_label_markdown(response.json()["choices"][0]["message"]["content"])

@@ -64,7 +64,7 @@ const MOCK_FEEDBACKS: Feedback[] = [
   {
     id: "FB-001",
     user_id: "U10086",
-    user_name: "张三",
+    user_name: "运营负责人",
     type: "功能异常",
     content: "点击发布按钮后，页面卡死，无法跳转到成功页面。",
     images: ["https://picsum.photos/seed/fb1/200/200"],
@@ -74,7 +74,7 @@ const MOCK_FEEDBACKS: Feedback[] = [
   {
     id: "FB-002",
     user_id: "U10021",
-    user_name: "李四",
+    user_name: "内容审核员",
     type: "产品建议",
     content: "希望增加热点趋势的周报导出功能，方便查看长期趋势。",
     images: [],

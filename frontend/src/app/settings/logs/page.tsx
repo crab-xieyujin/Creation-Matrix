@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useState, type ReactNode } from "react"
 import { 
   RefreshCw, 
   Search, 
@@ -76,7 +76,7 @@ const MOCK_CALLS: ModelCall[] = [
     id: "CALL-20260502001",
     content_id: "AI20260502001",
     timestamp: "2026-05-02 15:30:45",
-    model_name: "GPT-4o",
+    model_name: "GLM-4.5",
     version: "v2.1.0",
     provider: "OpenAI",
     caller: "智能客服-小程序",
@@ -94,9 +94,9 @@ const MOCK_CALLS: ModelCall[] = [
     id: "CALL-20260502002",
     content_id: "AI20260502002",
     timestamp: "2026-05-02 15:30:12",
-    model_name: "DeepSeek-R1",
+    model_name: "GLM-4.5",
     version: "v1.3.2",
-    provider: "DeepSeek",
+    provider: "ZhipuAI",
     caller: "内容创作平台",
     type: "chat/completions",
     duration: "1286ms",
@@ -112,7 +112,7 @@ const MOCK_CALLS: ModelCall[] = [
     id: "CALL-20260502003",
     content_id: "AI20260502003",
     timestamp: "2026-05-02 15:29:58",
-    model_name: "Embedding-3",
+    model_name: "GLM-4.5",
     version: "v1.0.1",
     provider: "OpenAI",
     caller: "知识库服务",
@@ -130,7 +130,7 @@ const MOCK_CALLS: ModelCall[] = [
     id: "CALL-20260502004",
     content_id: "AI20260502004",
     timestamp: "2026-05-02 15:29:18",
-    model_name: "GLM-4-Plus",
+    model_name: "GLM-4.5",
     version: "v1.6.0",
     provider: "ZhipuAI",
     caller: "AI助手-Web",
@@ -222,18 +222,16 @@ export default function ModelLogsPage() {
       {/* Filter Bar */}
       <section className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-          <Select value={modelFilter} onValueChange={setModelFilter}>
+          <Select value={modelFilter} onValueChange={(value) => value && setModelFilter(value)}>
             <SelectTrigger className="h-10 w-full rounded-xl border-slate-200 bg-white px-4 sm:w-40">
               <SelectValue placeholder="模型选择" />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="全部模型">全部模型</SelectItem>
-              <SelectItem value="GPT-4o">GPT-4o</SelectItem>
-              <SelectItem value="Doubao-Pro">Doubao-Pro</SelectItem>
-              <SelectItem value="Claude-3.5-Sonnet">Claude-3.5</SelectItem>
+              <SelectItem value="GLM-4.5">GLM-4.5</SelectItem>
             </SelectContent>
           </Select>
-          <Select value={statusFilter} onValueChange={setStatusFilter}>
+          <Select value={statusFilter} onValueChange={(value) => value && setStatusFilter(value)}>
             <SelectTrigger className="h-10 w-full rounded-xl border-slate-200 bg-white px-4 sm:w-36">
               <SelectValue placeholder="返回状态" />
             </SelectTrigger>
@@ -386,7 +384,7 @@ export default function ModelLogsPage() {
     "index": 0,
     "message": {
       "role": "assistant", 
-      "content": "媒体矩阵指挥部（Matrix Control Center）是您的一站式 AI 创作中枢..."
+      "content": "DearClaw 是您的一站式 AI 创作中枢..."
     },
     "finish_reason": "stop"
   }],
@@ -494,6 +492,117 @@ function CopyButton({ text }: { text: string }) {
       {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
       {copied ? "已复制" : "复制"}
     </Button>
+  )
+}
+
+function StatCard({
+  icon,
+  label,
+  value,
+  tone,
+}: {
+  icon: ReactNode
+  label: string
+  value: string
+  tone: "blue" | "emerald" | "rose" | "indigo" | "violet" | "orange"
+}) {
+  const toneClass = {
+    blue: "bg-blue-50",
+    emerald: "bg-emerald-50",
+    rose: "bg-rose-50",
+    indigo: "bg-indigo-50",
+    violet: "bg-violet-50",
+    orange: "bg-orange-50",
+  }[tone]
+
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white px-5 py-6 shadow-sm transition hover:shadow-md">
+      <div className="flex items-center gap-4">
+        <div className={cn("flex size-12 items-center justify-center rounded-2xl", toneClass)}>
+          {icon}
+        </div>
+        <div>
+          <div className="text-[20px] font-bold text-slate-900">{value}</div>
+          <div className="mt-1 text-sm font-medium text-slate-500">{label}</div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function TokenCard({
+  label,
+  value,
+  unit,
+  sub,
+  primary = false,
+  tone = "blue",
+}: {
+  label: string
+  value: number
+  unit: string
+  sub: string
+  primary?: boolean
+  tone?: "blue" | "emerald"
+}) {
+  return (
+    <div
+      className={cn(
+        "rounded-2xl border p-4",
+        primary ? "border-violet-500 bg-violet-600 text-white" : "border-slate-100 bg-white",
+      )}
+    >
+      <div className={cn("text-xs font-medium", primary ? "text-violet-100" : "text-slate-500")}>
+        {label}
+      </div>
+      <div className="mt-2 flex items-baseline gap-1">
+        <span className="font-mono text-2xl font-bold">{value.toLocaleString()}</span>
+        <span className={cn("text-[10px]", primary ? "text-violet-200" : "text-slate-400")}>
+          {unit}
+        </span>
+      </div>
+      <div
+        className={cn(
+          "mt-1 text-[10px] font-medium",
+          primary ? "text-violet-200" : tone === "emerald" ? "text-emerald-500" : "text-slate-300",
+        )}
+      >
+        {sub}
+      </div>
+    </div>
+  )
+}
+
+function TraceStep({
+  title,
+  time,
+  status,
+  desc,
+  isLast = false,
+}: {
+  title: string
+  time: string
+  status: "success" | "error"
+  desc: string
+  isLast?: boolean
+}) {
+  return (
+    <div className="relative flex gap-4">
+      {!isLast && <div className="absolute left-[7px] top-[24px] h-[calc(100%+8px)] w-[2px] bg-slate-100" />}
+      <div
+        className={cn(
+          "z-10 mt-1 size-4 rounded-full border-2 bg-white",
+          status === "success" ? "border-emerald-500" : "border-rose-500",
+        )}
+      />
+      <div className="flex-1 space-y-1 pb-4">
+        <div className="flex items-center justify-between gap-4">
+          <span className="text-sm font-bold text-slate-700">{title}</span>
+          <span className="font-mono text-xs text-slate-400">{time}</span>
+        </div>
+        <p className="text-xs leading-relaxed text-slate-500">{desc}</p>
+      </div>
+    </div>
   )
 }
 

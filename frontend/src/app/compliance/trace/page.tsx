@@ -41,14 +41,14 @@ import { cn } from "@/lib/utils"
 
 // 模拟数据 - 修正业务逻辑状态
 const INITIAL_TRACES = [
-  { id: "AI202604240001", time: "2026-04-24 09:42:18", model: "GPT-4o", user: "user_dev_01", security: "通过", status: "展示中" },
-  { id: "AI202604240002", time: "2026-04-24 10:15:22", model: "Doubao-Pro", user: "user_dev_05", security: "通过", status: "展示中" },
-  { id: "AI202604240003", time: "2026-04-24 11:30:05", model: "Doubao-Pro", user: "user_dev_03", security: "高风险", status: "已下架" },
-  { id: "AI202604240004", time: "2026-04-24 13:12:44", model: "Doubao-Lite", user: "user_dev_09", security: "通过", status: "展示中" },
-  { id: "AI202604240005", time: "2026-04-24 14:05:11", model: "GPT-4o", user: "user_dev_02", security: "通过", status: "展示中" },
-  { id: "AI202604240006", time: "2026-04-24 15:22:33", model: "GPT-3.5", user: "user_dev_04", security: "通过", status: "已下架" },
-  { id: "AI202604240007", time: "2026-04-24 16:40:19", model: "Doubao-Pro", user: "user_dev_01", security: "通过", status: "展示中" },
-  { id: "AI202604240008", time: "2026-04-24 17:55:00", model: "GPT-4o", user: "user_dev_07", security: "通过", status: "展示中" },
+  { id: "AI202604240001", time: "2026-04-24 09:42:18", model: "GLM-4.5", user: "user_dev_01", security: "通过", status: "展示中" },
+  { id: "AI202604240002", time: "2026-04-24 10:15:22", model: "GLM-4.5", user: "user_dev_05", security: "通过", status: "展示中" },
+  { id: "AI202604240003", time: "2026-04-24 11:30:05", model: "GLM-4.5", user: "user_dev_03", security: "高风险", status: "已下架" },
+  { id: "AI202604240004", time: "2026-04-24 13:12:44", model: "GLM-4.5", user: "user_dev_09", security: "通过", status: "展示中" },
+  { id: "AI202604240005", time: "2026-04-24 14:05:11", model: "GLM-4.5", user: "user_dev_02", security: "通过", status: "展示中" },
+  { id: "AI202604240006", time: "2026-04-24 15:22:33", model: "GLM-4.5", user: "user_dev_04", security: "通过", status: "已下架" },
+  { id: "AI202604240007", time: "2026-04-24 16:40:19", model: "GLM-4.5", user: "user_dev_01", security: "通过", status: "展示中" },
+  { id: "AI202604240008", time: "2026-04-24 17:55:00", model: "GLM-4.5", user: "user_dev_07", security: "通过", status: "展示中" },
 ]
 
 export default function TracePage() {

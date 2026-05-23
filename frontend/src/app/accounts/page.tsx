@@ -100,8 +100,9 @@ export default function AccountsPage() {
       toast.success(isNewAccount ? "账号已添加" : "账号配置已更新");
       setIsDialogOpen(false);
       void fetchAccounts();
-    } catch {
-      toast.error("保存失败");
+    } catch (error: any) {
+      const msg = error.response?.data?.detail || "保存失败";
+      toast.error(msg);
     } finally {
       setLoading(false);
     }

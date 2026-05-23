@@ -77,7 +77,7 @@ const MOCK_CALLS: ModelCall[] = [
     id: "CALL-20260502001",
     content_id: "AI20260502001",
     timestamp: "2026-05-02 15:30:45",
-    model_name: "GPT-4o",
+    model_name: "GLM-4.5",
     version: "v2.1.0",
     provider: "OpenAI",
     caller: "智能客服-小程序",
@@ -95,9 +95,9 @@ const MOCK_CALLS: ModelCall[] = [
     id: "CALL-20260502002",
     content_id: "AI20260502002",
     timestamp: "2026-05-02 15:30:12",
-    model_name: "DeepSeek-R1",
+    model_name: "GLM-4.5",
     version: "v1.3.2",
-    provider: "DeepSeek",
+    provider: "ZhipuAI",
     caller: "内容创作平台",
     type: "chat/completions",
     duration: "1286ms",
@@ -113,7 +113,7 @@ const MOCK_CALLS: ModelCall[] = [
     id: "CALL-20260502003",
     content_id: "AI20260502003",
     timestamp: "2026-05-02 15:29:58",
-    model_name: "Embedding-3",
+    model_name: "GLM-4.5",
     version: "v1.0.1",
     provider: "OpenAI",
     caller: "知识库服务",
@@ -131,7 +131,7 @@ const MOCK_CALLS: ModelCall[] = [
     id: "CALL-20260502004",
     content_id: "AI20260502004",
     timestamp: "2026-05-02 15:29:18",
-    model_name: "GLM-4-Plus",
+    model_name: "GLM-4.5",
     version: "v1.6.0",
     provider: "ZhipuAI",
     caller: "AI助手-Web",
@@ -231,18 +231,16 @@ export default function ModelCallsPage() {
             {/* Filter Bar - Strict alignment with sensitive-rules */}
             <section className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-                <Select value={modelFilter} onValueChange={setModelFilter}>
+                <Select value={modelFilter} onValueChange={(value) => value && setModelFilter(value)}>
                   <SelectTrigger className="h-11 w-full rounded-xl border-slate-200 bg-white px-4 sm:w-44">
                     <SelectValue placeholder="模型选择" />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="全部模型">全部模型</SelectItem>
-                    <SelectItem value="GPT-4o">GPT-4o</SelectItem>
-                    <SelectItem value="Doubao-Pro">Doubao-Pro</SelectItem>
-                    <SelectItem value="Claude-3.5-Sonnet">Claude-3.5</SelectItem>
+                    <SelectItem value="GLM-4.5">GLM-4.5</SelectItem>
                   </SelectContent>
                 </Select>
-                <Select value={statusFilter} onValueChange={setStatusFilter}>
+                <Select value={statusFilter} onValueChange={(value) => value && setStatusFilter(value)}>
                   <SelectTrigger className="h-11 w-full rounded-xl border-slate-200 bg-white px-4 sm:w-40">
                     <SelectValue placeholder="返回状态" />
                   </SelectTrigger>
@@ -373,7 +371,7 @@ export default function ModelCallsPage() {
                 <InfoItem label="调用时间" value={selectedCall?.timestamp} />
                 <InfoItem label="模型名称 / 版本" value={`${selectedCall?.model_name} / ${selectedCall?.version}`} />
                 <InfoItem label="调用方" value={selectedCall?.caller} />
-                <InfoItem label="发起用户" value="user_10001 (张三)" />
+                <InfoItem label="发起用户" value="user_10001 (运营负责人)" />
                 <InfoItem label="接口类型" value={selectedCall?.type} isCode />
                 <div className="space-y-1.5">
                   <div className="text-[12px] text-slate-400 font-medium">调用状态</div>
@@ -674,12 +672,14 @@ function StatCard({
   icon: React.ReactNode
   label: string
   value: string
-  tone: "violet" | "emerald" | "orange" | "blue"
+  tone: "violet" | "emerald" | "orange" | "blue" | "rose" | "indigo"
 }) {
   const toneClass = {
     violet: "bg-violet-50",
     emerald: "bg-emerald-50",
     orange: "bg-orange-50",
+    rose: "bg-rose-50",
+    indigo: "bg-indigo-50",
     blue: "bg-blue-50",
   }[tone]
 

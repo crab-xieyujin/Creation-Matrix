@@ -36,6 +36,7 @@ from .hotlists import fetch_topics
 from .hotspots.manager import HotspotManager
 from .publisher import publish_draft
 from .scheduler import pick_next_account
+from .scheduler_v2 import read_loop_status, stop_loop
 from .settings_manager import SettingsManager
 from .task_status import read_task_status, write_task_status
 from .db import (
@@ -72,7 +73,7 @@ app.add_middleware(
 class RunRequest(BaseModel):
     account_name: str | None = None
     index: int = 0
-    fetch_article: bool = False
+    fetch_article: bool = True
 
 
 class AccountModel(BaseModel):
@@ -712,10 +713,56 @@ async def run_pipeline(req: RunRequest):
 
     update_task_status(target_name, "启动中", message="正在拉起独立 CLI 执行进程")
     return {
-        "status": "started", 
+        "status": "started",
         "account_name": target_name,
         "message": f"Pipeline task for {target_name} has started."
     }
+
+
+# ── Continuous loop endpoints ──────────────────────────────────────────────────
+
+@app.post("/api/scheduler/start_loop")
+async def start_run_loop(background_tasks: BackgroundTasks, interval: float = 2.0):
+    """Start the continuous loop process (run all accounts → wait interval hours → repeat)."""
+    settings = load_settings()
+    # Check if already running
+    current = read_loop_status(settings)
+    if current.get("running"):
+        return {"status": "already_running", "message": "轮询已在运行中，如需重启请先停止"}
+
+    src_dir = str(Path(__file__).parent.parent)
+    env = os.environ.copy()
+    if env.get("PYTHONPATH"):
+        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{env['PYTHONPATH']}"
+    else:
+        env["PYTHONPATH"] = src_dir
+
+    try:
+        subprocess.Popen(
+            [sys.executable, "-m", "toutiao_pipeline", "run-loop", "--interval", str(interval)],
+            cwd=str(Path(__file__).resolve().parents[3]),
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"启动轮询进程失败: {exc}") from exc
+
+    return {"status": "started", "message": f"轮询已启动，间隔 {interval} 小时一轮"}
+
+
+@app.post("/api/run-loop/stop")
+async def stop_run_loop():
+    """Signal the running loop to stop after the current account finishes."""
+    settings = load_settings()
+    stop_loop(settings)
+    return {"status": "stopping", "message": "停止信号已发送，轮询将在当前账号完成后退出"}
+
+
+@app.get("/api/run-loop/status")
+async def get_run_loop_status():
+    """Return the current loop status (phase, round, current_account, next_round_at, accounts_status)."""
+    settings = load_settings()
+    return read_loop_status(settings)
 
 
 @app.get("/api/tasks/status/{account_name}")

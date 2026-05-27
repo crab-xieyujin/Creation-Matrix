@@ -16,7 +16,7 @@ from .config import Settings
 from .models import Article, Topic
 
 
-def fetch_article_from_url(settings: Settings, url: str) -> Article:
+def fetch_article_from_url(settings: Settings, url: str, fallback_title: str | None = None) -> Article:
     _assert_allowed_source(settings, url)
     response = requests.get(
         url,
@@ -29,9 +29,10 @@ def fetch_article_from_url(settings: Settings, url: str) -> Article:
         url=url,
         html=response.text,
         output_dir=settings.output_dir,
+        fallback_title=fallback_title,
     )
     if _should_use_dynamic_page(article, url):
-        dynamic_article = _fetch_article_from_dynamic_page(settings, url)
+        dynamic_article = _fetch_article_from_dynamic_page(settings, url, fallback_title)
         if dynamic_article.body_text.strip():
             return dynamic_article
     return article
@@ -40,7 +41,7 @@ def fetch_article_from_url(settings: Settings, url: str) -> Article:
 def fetch_article_from_topic(settings: Settings, topic: Topic) -> Article:
     if not topic.url:
         raise ValueError("这个热点没有详情链接，无法抓取文章。")
-    return fetch_article_from_url(settings, topic.url)
+    return fetch_article_from_url(settings, topic.url, fallback_title=topic.title)
 
 
 def parse_article_html(
@@ -48,9 +49,15 @@ def parse_article_html(
     url: str,
     html: str,
     output_dir: Path,
+    fallback_title: str | None = None,
 ) -> Article:
     soup = BeautifulSoup(html, "html.parser")
     title = _pick_title(soup)
+    
+    # 核心改进：当提取的网页标题是通用/无效名称时，若有 fallback_title 则选用
+    if (not title or title in ("今日头条", "今日头条 - 安全验证", "今日头条-安全验证", "头条热榜", "未命名文章", "安全验证", "抖音", "抖音安全验证")) and fallback_title:
+        title = fallback_title
+
     summary = _pick_summary(soup)
     content_root = _pick_content_root(soup)
     body_markdown, body_text = _extract_body(content_root)
@@ -60,13 +67,13 @@ def parse_article_html(
     # 核心改进：下载并校验原图
     image_pairs = _download_images(image_urls_raw, article_dir / "images", settings)
     
-    # 核心改进：如果原图不足 3 张，启动搜图补位
-    if len(image_pairs) < 3:
-        needed = 3 - len(image_pairs)
-        fallback_paths = _search_fallback_images(title or "热点新闻", needed, article_dir / "images", settings)
+    # 原文有多少图就用多少图，不再强行凑 3 张；但如果一张图都没有，必须兜底 1 张作为封面
+    if not image_pairs:
+        print("警告：原文无有效配图，启动互联网搜图兜底获取封面...", flush=True)
+        fallback_paths = _search_fallback_images(title or "热点新闻", 1, article_dir / "images", settings)
         for p in fallback_paths:
-            # 补位的图我们给它起个虚构的 URL，确保 publisher 能处理
             image_pairs.append((f"https://fallback.images/{p.name}", p))
+            
     image_pairs = _dedupe_image_pairs(image_pairs)
     final_urls = [pair[0] for pair in image_pairs]
     final_paths = [pair[1] for pair in image_pairs]
@@ -201,6 +208,12 @@ def _extract_image_urls(root: BeautifulSoup, base_url: str) -> list[str]:
         candidate = (candidate or "").strip()
         if not candidate or candidate.startswith("data:image"):
             return
+        
+        # 过滤 UI 资源、Logo、头像等非文章配图
+        lower_url = candidate.lower()
+        if any(keyword in lower_url for keyword in ("logo", "avatar", "favicon", "icon", "loading", "sprite", "ttfe", "/static/")):
+            return
+            
         for raw in _split_image_candidates(candidate):
             absolute = urljoin(base_url, raw)
             if absolute and absolute not in seen:
@@ -250,15 +263,49 @@ def _split_image_candidates(value: str) -> list[str]:
 
 
 def _clean_image_url(url: str) -> str:
-    """剥离 CDN 裁剪参数，获取高清原图"""
-    # 针对头条/字节系 CDN (byteimg.com)
-    if "byteimg.com" in url:
-        # 去掉 ~noop.image 这种后缀及其后面的参数
-        url = re.sub(r"~.*$", "", url)
-        url = re.sub(r"\?.*$", "", url)
+    """剥离 CDN 裁剪和水印参数，获取高清原图"""
+    import re
+    # 针对头条/字节系 CDN (byteimg.com 或 toutiaoimg.com 等)
+    if "pstatp.com" in url or "byteimg.com" in url or "toutiaoimg.com" in url or "toutiaoimg.cn" in url:
+        url = re.sub(r"p\d+\.pstatp\.com", "p3.toutiaoimg.com", url)
+        if "-sign.toutiaoimg" not in url:
+            url = re.sub(r"p\d+\.toutiaoimg\.(com|cn)", "p3.toutiaoimg.com", url)
+            if "~" in url:
+                url = re.sub(r"~.*$", "", url)
+            if "?" in url:
+                url = url.split("?")[0]
+            
     # 针对通用 CDN 参数 (w=...&h=... 或 image_size=...)
-    url = re.sub(r"[?&](w|h|width|height|image_size|x-oss-process)=[^&]*", "", url)
+    if "-sign.toutiaoimg" not in url:
+        url = re.sub(r"[?&](w|h|width|height|image_size|x-oss-process)=[^&]*", "", url)
     return url
+
+
+def _crop_bottom_watermark(image_path: Path) -> None:
+    """物理裁剪图片底部 6% 的高度，以自动擦除头条的像素水印，同时避开 GIF 动图以防帧损坏。"""
+    try:
+        if image_path.suffix.lower() == ".gif":
+            return
+        
+        with Image.open(image_path) as img:
+            if getattr(img, "is_animated", False):
+                return
+            
+            width, height = img.size
+            if width <= 0 or height <= 0:
+                return
+            
+            # 计算裁剪高度：裁掉底部 6%，保留 94%
+            crop_height = int(height * 0.94)
+            if crop_height < 100:  # 保护过小的图片不被过度裁剪
+                return
+            
+            box = (0, 0, width, crop_height)
+            cropped_img = img.crop(box)
+            cropped_img.save(image_path, format=img.format)
+            print(f"DEBUG: 成功物理裁剪图片 {image_path.name}，新尺寸 {width}x{crop_height} (原 {width}x{height})", flush=True)
+    except Exception as e:
+        print(f"DEBUG: 裁剪图片 {image_path.name} 失败: {e}", flush=True)
 
 
 def _is_image_suitable(path: Path) -> bool:
@@ -275,6 +322,63 @@ def _is_image_suitable(path: Path) -> bool:
     except Exception as e:
         print(f"DEBUG: 无法校验图片 {path.name}: {e}", flush=True)
         return False
+
+
+def _search_baidu_fallback_images(query: str, count: int, images_dir: Path) -> list[Path]:
+    """当 DuckDuckGo 被屏蔽或限制时，自动降级到百度图片搜索获取高质量中文配图"""
+    print(f"正在启动百度图片搜索引擎进行高清补位: '{query}'...", flush=True)
+    downloaded: list[Path] = []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://image.baidu.com/search/index"
+    }
+    import urllib.parse
+    encoded_query = urllib.parse.quote(query)
+    url = f"https://image.baidu.com/search/acjson?tn=resultjson_com&ipn=rj&ct=201326592&fp=result&queryWord={encoded_query}&cl=2&lm=-1&ie=utf-8&oe=utf-8&st=-1&ic=0&word={encoded_query}&face=0&istype=2&nc=1&pn=1&rn=30"
+    try:
+        session = requests.Session()
+        session.headers.update(headers)
+        # 预访百度主页，初始化会话 Cookie 绕过反爬限制
+        try:
+            session.get("https://image.baidu.com/", timeout=5)
+        except Exception:
+            pass
+            
+        resp = session.get(url, timeout=10)
+        resp.raise_for_status()
+        try:
+            data = resp.json()
+        except Exception:
+            import re
+            cleaned_text = re.sub(r'\\x[0-9a-fA-F]{2}', '', resp.text)
+            data = json.loads(cleaned_text)
+            
+        items = data.get("data", [])
+        for item in items:
+            if len(downloaded) >= count:
+                break
+            img_url = item.get("middleURL") or item.get("hoverURL") or item.get("objURL") or item.get("thumbURL")
+            if not img_url or not img_url.startswith("http"):
+                continue
+                
+            try:
+                img_resp = session.get(img_url, timeout=10)
+                img_resp.raise_for_status()
+                
+                suffix = _guess_suffix(img_url, img_resp.headers.get("Content-Type", ""))
+                path = images_dir / f"fallback_baidu_{len(downloaded)+1}{suffix}"
+                path.write_bytes(img_resp.content)
+                
+                if _is_image_suitable(path):
+                    downloaded.append(path.resolve())
+                    print(f"  成功获取百度高清配图: {img_url[:60]}...", flush=True)
+                else:
+                    path.unlink(missing_ok=True)
+            except Exception:
+                continue
+    except Exception as e:
+        print(f"百度图片补位异常: {e}", flush=True)
+    return downloaded
 
 
 def _search_fallback_images(query: str, count: int, images_dir: Path, settings: Settings) -> list[Path]:
@@ -310,6 +414,13 @@ def _search_fallback_images(query: str, count: int, images_dir: Path, settings: 
                     continue
     except Exception as e:
         print(f"互联网搜图异常: {e}", flush=True)
+        
+    # 核心增强：如果 DDG 搜图失败（如遭遇 403 频控），自动启动百度图片搜索作为高强度中文兜底
+    if len(downloaded) < count:
+        needed = count - len(downloaded)
+        baidu_downloaded = _search_baidu_fallback_images(query, needed, images_dir)
+        downloaded.extend(baidu_downloaded)
+        
     return downloaded
 
 
@@ -339,6 +450,9 @@ def _download_images(image_urls: list[str], images_dir: Path, settings: Settings
             suffix = _guess_suffix(image_url, response.headers.get("Content-Type", ""))
             path = images_dir / f"orig_{i+1:02d}{suffix}"
             path.write_bytes(response.content)
+            
+            # 物理裁剪底部 6% 的高度以自动擦除头条像素水印
+            _crop_bottom_watermark(path)
             
             # 只有尺寸合格的才留下
             if _is_image_suitable(path):
@@ -387,19 +501,27 @@ def _guess_suffix(image_url: str, content_type: str) -> str:
 
 
 def _article_dir(output_dir: Path, title: str) -> Path:
-    safe = "".join(ch if ch.isascii() and ch.isalnum() else "-" for ch in title.lower())
-    safe = "-".join(part for part in safe.split("-") if part)[:48] or "article"
+    safe = "".join(ch if ch.isalnum() else "-" for ch in title.strip())
+    safe = "-".join(part for part in safe.split("-") if part)[:48]
+    if not safe:
+        import hashlib
+        safe = "article-" + hashlib.md5(title.encode("utf-8")).hexdigest()[:10]
     return output_dir / "articles" / safe
 
 
 def _should_use_dynamic_page(article: Article, url: str) -> bool:
-    # 如果正文是空的，或者一张图都没薅到，那基本就是碰到懒加载的硬骨头了，必须开动态
-    if not article.body_text.strip() or not article.image_urls:
+    # 如果正文是空的，或者一张真图都没薅到（只有兜底图），那基本就是碰到懒加载的硬骨头了，必须开动态
+    if not article.body_text.strip():
         return True
+        
+    has_real_images = any(not img_url.startswith("https://fallback.images/") for img_url in article.image_urls)
+    if not has_real_images:
+        return True
+        
     return "toutiao.com/trending/" in url or article.title in {"今日头条", "头条热榜", "未命名文章"}
 
 
-def _fetch_article_from_dynamic_page(settings: Settings, url: str) -> Article:
+def _fetch_article_from_dynamic_page(settings: Settings, url: str, fallback_title: str | None = None) -> Article:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -424,7 +546,7 @@ def _fetch_article_from_dynamic_page(settings: Settings, url: str) -> Article:
         # 针对头条的长文大坑：更暴力地寻找并点击“展开全文”
         print("正在尝试暴力破解‘展开全文’...")
         try:
-            # 1. 尝试所有可能的文本和 class
+            # 1. 尝试所有可能的文本 and class
             for text in ["展开阅读全文", "展开全文", "查看更多", "展开"]:
                 try:
                     btns = page.get_by_text(text, exact=False).all()
@@ -438,7 +560,7 @@ def _fetch_article_from_dynamic_page(settings: Settings, url: str) -> Article:
         except Exception:
             pass
             
-        # 最后截一张“展开后”的实况图，以防万一
+        # 最后截一张“展开后”的实况图，い防万一
         print("记录展开后的页面实况...")
         page.screenshot(path=str(settings.output_dir / "debug-expanded.png"), full_page=False)
             
@@ -468,6 +590,9 @@ def _fetch_article_from_dynamic_page(settings: Settings, url: str) -> Article:
         page.wait_for_timeout(2000) # 给图片渲染一点缓冲时间
         
         title = page.title().strip() or "今日头条"
+        if (not title or title in ("今日头条", "今日头条 - 安全验证", "今日头条-安全验证", "头条热榜", "未命名文章", "安全验证", "抖音", "抖音安全验证")) and fallback_title:
+            title = fallback_title
+            
         html = page.content()
         visible_text = page.locator("body").inner_text(timeout=10_000)
         browser.close()
@@ -480,10 +605,10 @@ def _fetch_article_from_dynamic_page(settings: Settings, url: str) -> Article:
     # 核心改进：下载并校验原图
     image_pairs = _download_images(image_urls_raw, article_dir / "images", settings)
     
-    # 核心改进：补位逻辑
-    if len(image_pairs) < 3:
-        needed = 3 - len(image_pairs)
-        fallback_paths = _search_fallback_images(title or "热点新闻", needed, article_dir / "images", settings)
+    # 原文有多少图就用多少图，不再强行凑 3 张；但如果一张图都没有，必须兜底 1 张作为封面
+    if not image_pairs:
+        print("警告：动态页面无有效配图，启动互联网搜图兜底获取封面...", flush=True)
+        fallback_paths = _search_fallback_images(title or "热点新闻", 1, article_dir / "images", settings)
         for p in fallback_paths:
             image_pairs.append((f"https://fallback.images/{p.name}", p))
             

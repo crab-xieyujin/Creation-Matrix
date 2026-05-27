@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+import tempfile
 from pathlib import Path
 
 from .articles import fetch_article_from_topic, fetch_article_from_url, load_article
@@ -16,26 +18,27 @@ from .hotlists import fetch_topics, save_topics
 from .models import Topic
 from .publisher import export_manual_publish_assets, init_account_session, publish_draft
 from .scheduler import install_windows_task, pick_next_account, query_windows_task
+from .scheduler_v2 import run_loop, stop_loop
 from .task_status import write_task_status
 from .db import (
     save_topics_to_db,
     get_next_topic_for_account,
     mark_topic_as_consumed,
-    get_today_publish_count,
 )
+
+_GLOBAL_LOCK_FILE = None
 
 
 def acquire_global_lock() -> None:
+    global _GLOBAL_LOCK_FILE
     lock_path = Path(tempfile.gettempdir()) / "toutiao_pipeline.lock"
     try:
         if sys.platform == "win32":
             import msvcrt
-            global _GLOBAL_LOCK_FILE
             _GLOBAL_LOCK_FILE = open(lock_path, "w")
             msvcrt.locking(_GLOBAL_LOCK_FILE.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-            global _GLOBAL_LOCK_FILE
             _GLOBAL_LOCK_FILE = open(lock_path, "w")
             fcntl.flock(_GLOBAL_LOCK_FILE, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except Exception:
@@ -93,8 +96,9 @@ def cmd_fetch_article(args: argparse.Namespace, settings: Settings | None = None
             account = resolve_toutiao_account(settings, args.account)
             settings = get_effective_settings(settings, account)
 
-    if args.url:
-        article = fetch_article_from_url(settings, args.url)
+    url_val = getattr(args, "url", None)
+    if url_val:
+        article = fetch_article_from_url(settings, url_val)
     else:
         if topic is None:
             topic = _resolve_topic(args, settings=settings)
@@ -123,16 +127,22 @@ def cmd_generate(args: argparse.Namespace, settings: Settings | None = None, top
     if args.article_file:
         article = load_article(Path(args.article_file).resolve())
     else:
-        # 这里我加了自动寻踪逻辑：尝试找一下刚才抓取的正文
-        try:
-            article_dir = settings.output_dir / "articles"
-            # 简单粗暴：找最新的那个或者跟当前索引匹配的（这里先找最新的 article.json 试试）
-            article_paths = sorted(article_dir.glob("**/article.json"))
-            if article_paths:
-                article = load_article(article_paths[-1])
-                print(f"自动发现爆款正文素材: {article_paths[-1]}")
-        except Exception:
-            pass
+        # 仅按 topic URL/title 精确匹配对应已抓取的文章目录，不加载不相关的旧缓存
+        # 之前的 sorted(glob)[-1] 会按字母序取最后一个 article.json，导致所有账号
+        # 都错误地复用同一篇缓存文章（如杨梅事件），现已修复。
+        if topic is not None:
+            try:
+                from .articles import _article_dir
+                article_dir = settings.output_dir / "articles"
+                # 先按 topic.title 匹配对应目录下的 article.json
+                matched_path = _article_dir(settings.output_dir, topic.title) / "article.json"
+                if matched_path.exists():
+                    article = load_article(matched_path)
+                    print(f"精确匹配到话题素材: {matched_path}")
+                else:
+                    print(f"未找到话题 [{topic.title}] 的预抓取素材，AI 将凭话题标题独立创作。")
+            except Exception as e:
+                print(f"素材精确匹配异常（已跳过）: {e}")
 
     prompt = render_prompt(settings.prompt_template, topic, article=article)
     markdown = generate_markdown(settings, prompt)
@@ -285,10 +295,27 @@ def cmd_run_rotating(args: argparse.Namespace) -> None:
 
 
 def cmd_run_quota(args: argparse.Namespace) -> None:
-    acquire_global_lock()
+    # 注意：这里故意不调用 acquire_global_lock()。
+    # 因为 run_heartbeat() 会依次启动多个 "run --account X" 子进程，
+    # 每个子进程内部会自行获取全局锁。
+    # 如果在这里提前占锁，所有子进程都会因锁冲突而 sys.exit(0)，
+    # 父进程却会将 returncode=0 误判为"发布成功"，导致实际上没有任何文章被发布。
     settings = load_settings()
     from .scheduler_v2 import run_heartbeat
     run_heartbeat(settings)
+
+
+def cmd_run_loop(args: argparse.Namespace) -> None:
+    """持续轮询：执行一轮 → 等待 interval 小时 → 再执行一轮，直到收到停止信号。"""
+    settings = load_settings()
+    run_loop(settings, interval_hours=getattr(args, "interval", 2.0))
+
+
+def cmd_stop_loop(args: argparse.Namespace) -> None:
+    """写入停止标志，轮询进程将在当前账号执行完毕后退出。"""
+    settings = load_settings()
+    stop_loop(settings)
+    print("停止信号已写入，轮询将在当前账号完成后退出。")
 
 
 def cmd_install_task(args: argparse.Namespace) -> None:
@@ -373,6 +400,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     quota_parser = subparsers.add_parser("run-quota", help="启动智能配额查账并执行后台轮询发文")
     quota_parser.set_defaults(func=cmd_run_quota)
+
+    loop_parser = subparsers.add_parser("run-loop", help="连续轮询：执行全部账号→等待→再执行，直到停止")
+    loop_parser.add_argument("--interval", type=float, default=2.0, help="轮次间隔（小时），默认 2.0")
+    loop_parser.set_defaults(func=cmd_run_loop)
+
+    stop_loop_parser = subparsers.add_parser("stop-loop", help="发送停止信号给正在运行的轮询进程")
+    stop_loop_parser.set_defaults(func=cmd_stop_loop)
 
     task_parser = subparsers.add_parser("install-task", help="安装 Windows 每日定时任务")
     task_parser.add_argument("--task-name", default="ToutiaoPipelineDaily", help="计划任务名称")

@@ -86,7 +86,7 @@ def sync_monitored_account(settings: Settings, account: dict[str, Any]) -> int:
             "cover": art.get("cover", ""),
             "source": f"大V监控: {name}",
             "source_type": "fixed_account",
-            "tags": art.get("tags") or ["大V监控", name],
+            "tags": list(dict.fromkeys((art.get("tags") or ["大V监控"]) + ([name] if name and name != "未知作者" else []))),
             "fetched_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
             "comment_count": art.get("comment_count", 0),
             "read_count": art.get("read_count", 0)

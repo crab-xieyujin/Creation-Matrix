@@ -28,32 +28,72 @@ class SettingsManager:
         self.profile_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def get_models(self) -> List[Dict[str, Any]]:
-        if not self.models_file.exists():
-            # 默认从环境变量初始化一个
-            import os
-            from dotenv import load_dotenv
-            load_dotenv()
-            
+        import os
+        from dotenv import load_dotenv
+        load_dotenv()
+
+        models = []
+        if self.models_file.exists():
+            try:
+                models = json.loads(self.models_file.read_text(encoding="utf-8"))
+            except Exception:
+                models = []
+        
+        # 1. 查找或初始化 default-openai，并强制从 .env 动态覆盖敏感字段，杜绝核心秘钥泄露风险
+        default_found = False
+        for m in models:
+            if m.get("id") == "default-openai":
+                m["name"] = os.getenv("MINIMAX_MODEL", os.getenv("OPENAI_MODEL", m.get("name")))
+                m["apiKey"] = os.getenv("MINIMAX_API_KEY", os.getenv("OPENAI_API_KEY", m.get("apiKey")))
+                m["baseUrl"] = os.getenv("MINIMAX_BASE_URL", os.getenv("OPENAI_BASE_URL", m.get("baseUrl")))
+                default_found = True
+                break
+                
+        if not default_found:
             default_model = {
                 "id": "default-openai",
-                "name": os.getenv("OPENAI_MODEL", "gpt-3.5-turbo"),
-                "provider": "OpenAI",
-                "apiKey": os.getenv("OPENAI_API_KEY", ""),
-                "baseUrl": os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+                "name": os.getenv("MINIMAX_MODEL", os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")),
+                "provider": "MiniMax",
+                "apiKey": os.getenv("MINIMAX_API_KEY", os.getenv("OPENAI_API_KEY", "")),
+                "baseUrl": os.getenv("MINIMAX_BASE_URL", os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")),
                 "status": "active",
                 "type": "LLM",
                 "capabilities": ["文本", "逻辑推理"],
-                "description": "系统默认模型（来源于 .env 配置）"
+                "description": "系统默认模型（从 .env 自动动态注入，防泄露）"
             }
-            return [default_model]
-        return json.loads(self.models_file.read_text(encoding="utf-8"))
+            models.insert(0, default_model)
+            
+        return models
 
     def save_models(self, models: List[Dict[str, Any]]) -> None:
-        self.models_file.write_text(json.dumps(models, ensure_ascii=False, indent=2), encoding="utf-8")
+        import copy
+        # 深度复制以防污染内存中的 models 列表
+        to_save = copy.deepcopy(models)
+        for m in to_save:
+            m_id = m.get("id")
+            if m_id == "default-openai":
+                m["apiKey"] = "env:MINIMAX_API_KEY"
+                m["baseUrl"] = "env:MINIMAX_BASE_URL"
+            elif m_id == "custom-doubao":
+                m["apiKey"] = "env:DOUBAO_API_KEY"
+                m["baseUrl"] = "env:DOUBAO_BASE_URL"
+            elif m_id == "zhipu-glm-5":
+                m["apiKey"] = "env:ZHIPU_API_KEY"
+                m["baseUrl"] = "env:ZHIPU_BASE_URL"
+        self.models_file.write_text(json.dumps(to_save, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def get_model_by_id(self, model_id: str) -> Dict[str, Any] | None:
         models = self.get_models()
         for m in models:
             if m["id"] == model_id:
-                return m
+                # 动态解析 env: 占位符仅用于后端接口调用，确保 UI 编辑和保存时占位符不会被明文破坏
+                import os
+                import copy
+                resolved = copy.deepcopy(m)
+                for field in ("apiKey", "baseUrl"):
+                    val = str(resolved.get(field, "")).strip()
+                    if val.startswith("env:"):
+                        env_var = val.split("env:", 1)[1].strip()
+                        resolved[field] = os.getenv(env_var, "")
+                return resolved
         return None

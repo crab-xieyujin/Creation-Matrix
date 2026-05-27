@@ -23,9 +23,17 @@ class AgentExecutor:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.settings_mgr = SettingsManager(settings.output_dir)
+        
+        # 统一模型配置：优先从 models.json 中获取已启用的 default-openai 配置，没有则回退到 .env
         self.api_key = settings.openai_api_key
         self.base_url = settings.openai_base_url
         self.model = settings.openai_model
+        
+        default_model = self.settings_mgr.get_model_by_id("default-openai")
+        if default_model and default_model.get("status") == "active":
+            self.api_key = default_model.get("apiKey", self.api_key)
+            self.base_url = default_model.get("baseUrl", self.base_url)
+            self.model = default_model.get("name", self.model)
 
     def chat(
         self,

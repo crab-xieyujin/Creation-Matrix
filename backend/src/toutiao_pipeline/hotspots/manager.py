@@ -11,6 +11,7 @@ from .channels.baidu import BaiduCrawler
 from .channels.netease import NeteaseCrawler
 from .channels.tencent import TencentCrawler
 from .channels.sohu import SohuCrawler
+from .channels.toutiao_ent import ToutiaoEntCrawler
 
 
 class HotspotManager:
@@ -23,14 +24,36 @@ class HotspotManager:
             "netease": NeteaseCrawler(),
             "tencent": TencentCrawler(),
             "sohu": SohuCrawler(),
+            "toutiao_ent": ToutiaoEntCrawler(),
         }
         self.config = self._load_config()
         self.cache_ttl_seconds = cache_ttl_seconds
-        self._cache_data: Dict[str, List[Dict[str, Any]]] = {}
-        self._cache_timestamp = 0.0
+        
+        # 本地持久化缓存文件，防止重启服务（双击bat）时缓存被清空
+        self.cache_file = Path("output/hotspots_cache.json")
+        self._cache_data = self._load_cache_file()
+        self._cache_timestamp = self._get_cache_file_mtime()
+        
         self._cache_lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._refreshing = False
+
+    def _load_cache_file(self) -> Dict[str, List[Dict[str, Any]]]:
+        if self.cache_file.exists():
+            try:
+                import json
+                return json.loads(self.cache_file.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return {}
+
+    def _get_cache_file_mtime(self) -> float:
+        if self.cache_file.exists():
+            try:
+                return self.cache_file.stat().st_mtime
+            except Exception:
+                pass
+        return 0.0
 
     def _load_config(self) -> Dict[str, bool]:
         if self.config_path.exists():
@@ -52,6 +75,7 @@ class HotspotManager:
             "netease": "网易新闻",
             "tencent": "腾讯新闻",
             "sohu": "搜狐号",
+            "toutiao_ent": "头条娱乐频道",
         }
         return [
             {"id": name, "name": names.get(name, name.capitalize()), "enabled": self.config.get(name, False)}
@@ -103,6 +127,12 @@ class HotspotManager:
         with self._cache_lock:
             self._cache_data = data
             self._cache_timestamp = time.time()
+            # 将新抓取的数据持久化保存到本地文件
+            try:
+                self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+                self.cache_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception as e:
+                print(f"Failed to write hotspots cache file: {e}")
 
     def _refresh_cache(self):
         if not self._refresh_lock.acquire(blocking=False):
@@ -135,10 +165,7 @@ class HotspotManager:
         if is_fresh:
             return cached
 
-        if cached:
-            self.refresh_cache_async()
-            return cached
-
-        data = self._fetch_all_enabled_fresh()
-        self._update_cache(data)
-        return data
+        # 核心改动：永远只在后台线程中抓取（refresh_cache_async），并立即返回当前缓存的数据。
+        # 即使是首次运行或刚刚双击启动，也会立即返回空字典，防止同步阻塞 HTTP API 响应。
+        self.refresh_cache_async()
+        return cached

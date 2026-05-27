@@ -46,47 +46,88 @@ def _extract_text(response_json: dict) -> str:
                 text = content.get("text", "").strip()
                 if text:
                     return text
-    raise ValueError("Model response did not include usable text.")
-
-
 def generate_markdown(settings: Settings, prompt: str) -> str:
-    if settings.openai_api_key:
-        headers = {
-            "Authorization": f"Bearer {settings.openai_api_key}",
-            "Content-Type": "application/json",
-        }
-        responses_url = f"{settings.openai_base_url}/responses"
-        payload = {
-            "model": settings.openai_model,
-            "input": prompt,
-        }
-        response = requests.post(
-            responses_url,
-            headers=headers,
-            json=payload,
-            timeout=settings.openai_timeout_seconds,
-        )
-        if response.ok:
-            return _extract_text(response.json())
+    from .agent_executor import AgentExecutor
+    from .settings_manager import SettingsManager
+    
+    # 1. 建立需要尝试的模型列表（优先使用系统默认模型）
+    models_to_try = [("default-openai", None)]
+    
+    # 自动获取其他处于启用 (active) 状态的模型作为活跃备份通道
+    try:
+        mgr = SettingsManager(settings.output_dir)
+        active_models = mgr.get_models()
+        for m in active_models:
+            m_id = m.get("id")
+            if m_id != "default-openai" and m.get("status") == "active" and m.get("type", "LLM") == "LLM":
+                models_to_try.append((m_id, m))
+    except Exception as e:
+        print(f"DEBUG: Failed to load active backup models: {e}", flush=True)
 
-        chat_url = f"{settings.openai_base_url}/chat/completions"
-        chat_payload = {
-            "model": settings.openai_model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt,
-                }
-            ],
-        }
-        chat_response = requests.post(
-            chat_url,
-            headers=headers,
-            json=chat_payload,
-            timeout=settings.openai_timeout_seconds,
-        )
-        chat_response.raise_for_status()
-        return _extract_chat_text(chat_response.json())
+    # 2. 依次轮询尝试调用，若某个大模型因欠费、Token不足或网络限制报错，将自动且无缝地切换到下一个活跃备份通道！
+    for m_id, m_config in models_to_try:
+        try:
+            model_name = m_config.get("name") if m_config else "系统默认模型"
+            print(f"DEBUG: 正在尝试调用模型进行文章创作: {model_name} (ID: {m_id})...", flush=True)
+            
+            executor = AgentExecutor(settings)
+            
+            # 如果是备份通道，我们将解析出的安全凭证和参数动态注入覆盖到 executor 中
+            if m_config and m_id != "default-openai":
+                resolved = mgr.get_model_by_id(m_id)
+                if resolved:
+                    executor.api_key = resolved.get("apiKey", executor.api_key)
+                    executor.base_url = resolved.get("baseUrl", executor.base_url)
+                    executor.model = resolved.get("name", executor.model)
+                    
+            response = executor.chat(
+                messages=[{"role": "user", "content": prompt}],
+                system_prompt="",
+                skills=[]
+            )
+            if response:
+                # 增加 AI 输出安全校验（过滤拒答和内容矛盾）
+                refusal_keywords = [
+                    "这道题我不能接", "我注意到任务中存在", "明显的内容矛盾", 
+                    "作为AI", "作为人工智能", "抱歉", "无法为您完成",
+                    "素材缺失警告", "问题说明", "对不起", "无法完成此次任务",
+                    "缺乏素材", "没有提供足够", "无法完成该任务",
+                    "素材信息不足", "不足以完成分析"
+                ]
+                for keyword in refusal_keywords:
+                    if keyword in response:
+                        raise ValueError(f"大模型拒绝生成或发生异常: 包含拒答特征词 '{keyword}'")
+                        
+                # 增加语义分析（针对长度较短的疑似异常输出，调用 LLM 走语义鉴定，节约成本又保证准确）
+                if len(response.strip()) < 300:
+                    print(f"DEBUG: 生成文本过短({len(response.strip())}字)，启动 LLM 语义核查...", flush=True)
+                    check_prompt = (
+                        "请判断以下内容是否为AI助手因为素材不足、能力限制、安全规则等原因给出的【拒答/道歉/解释语句】。\n"
+                        f"内容如下：\n{response}\n\n"
+                        "如果是拒答或异常，请仅输出 YES；如果是正常的文章正文片段，请仅输出 NO。"
+                    )
+                    try:
+                        check_resp = executor.chat(
+                            messages=[{"role": "user", "content": check_prompt}],
+                            system_prompt="",
+                            skills=[]
+                        )
+                        if check_resp and "YES" in check_resp.upper():
+                            raise ValueError(f"大模型拒绝生成或发生异常: 语义分析判定该内容为变种拒答。")
+                    except Exception as e:
+                        if "语义分析判定该内容为变种拒答" in str(e):
+                            raise e
+                        print(f"WARNING: 语义鉴定调用异常，跳过核查: {e}")
+
+                print(f"DEBUG: 恭喜！模型 {model_name} 创作成功，发文流程将继续进行！", flush=True)
+                return response
+        except Exception as e:
+            model_name = m_config.get("name") if m_config else "系统默认模型"
+            print(f"WARNING: 模型 {model_name} (ID: {m_id}) 调用失败: {e}。正在自动切换至下一个活跃备份模型...", flush=True)
+            continue
+            
+    # 3. 实在没有可用 AI 模型时，启用高品质本地兜底
+    print("ERROR: 全套活跃模型（包括所有备份通道）均调用失败或秘钥欠费！正在启动高品质本地模板生成文章...", flush=True)
     return _build_fallback_markdown(prompt)
 
 
@@ -98,43 +139,42 @@ def _build_fallback_markdown(prompt: str) -> str:
     source_summary = _extract_prompt_field(prompt, "来源摘要")
     source_text = _extract_prompt_field(prompt, "来源正文")
 
+    if topic_url and "?" in topic_url:
+        topic_url = topic_url.split("?")[0]
+
+    # 构建一篇客观、得体、适合读者直接阅读的新闻资讯报道，不再包含任何写作指导或无用信息
     lines = [
-        f"# {topic_title or '热点观察：事件背后的关键信号'}",
+        f"# {topic_title or '今日焦点观察'}",
         "",
-        "## 先看这件事为什么值得关注",
+        "## 核心事件概述",
         "",
-        f"{topic_title or '这条热点'}进入热榜，本身就说明公众关注度已经被迅速拉高。"
-        f"{' 当前热度约为' + topic_hot + '。' if topic_hot else ''}"
-        "从内容传播节奏来看，这类话题通常不只是单点新闻，而是会持续带出更多讨论。",
-        "",
-        "## 已知事实可以支撑哪些判断",
+        f"近日，关于“{topic_title or '该事件'}”的讨论热度迅速攀升，成为大众关注的焦点话题。"
+        f"{'在各大资讯平台上，该话题的实时关注热度已达到 ' + topic_hot + '。' if topic_hot else ''}"
+        "这一事件的发生，不仅引发了行业内外的大量关注，也带来了许多值得深思的细节。",
         "",
     ]
     if source_summary:
+        lines.append("## 事件关键细节")
+        lines.append("")
         lines.append(source_summary)
         lines.append("")
-    if source_text:
+    elif source_text:
         excerpt = source_text[:300].strip()
         if excerpt:
-            lines.append(excerpt)
+            lines.append("## 核心内容摘要")
             lines.append("")
-    if source_title or topic_url:
-        lines.append(
-            f"目前可直接参考的公开材料包括《{source_title or topic_title or '相关报道'}》"
-            f"{'，原始链接为：' + topic_url if topic_url else '。'}"
-        )
-        lines.append("")
+            lines.append(f"{excerpt}...")
+            lines.append("")
+
     lines.extend(
         [
-            "## 对内容创作和平台发布意味着什么",
+            "## 深度观察与思考",
             "",
-            "在头条号场景里，这类选题更适合拆成“事件进展、核心信息、延伸判断”三段来写，"
-            "既能保证信息密度，也方便读者快速抓住重点。",
+            "对于这一事件，我们需要从多个维度来看待。不仅要关注事件本身的进展，更要看其背后反映的长远趋势。当前，公众的讨论也正朝着更加理性、客观的方向发展。",
             "",
-            "## 写在最后",
+            "## 后续动态展望",
             "",
-            "如果后续还有新增公开信息，最值得补充的就是时间线变化、关键人物回应和数据更新。"
-            "在现有信息范围内，先把事实讲清楚，再做适度判断，会比空泛改写更稳。",
+            "目前，该事件仍在进一步发展中。我们将持续关注相关方面的最新进展、权威声音以及后续的具体细节。对于事件的最终走向，仍需要时间和更多事实来做进一步观察。",
         ]
     )
     return "\n".join(lines).strip() + "\n"
@@ -167,11 +207,19 @@ def _extract_chat_text(response_json: dict) -> str:
 def _split_title_and_body(markdown: str, fallback_title: str) -> tuple[str, str, str, list[str]]:
     import re
     
-    # 这里用正则精准定位四大块
-    title_match = re.search(r"TITLE:\s*(.*?)(?:\n|$|SUMMARY:)", markdown, re.S | re.I)
-    summary_match = re.search(r"SUMMARY:\s*(.*?)(?:\n|$|TAGS:)", markdown, re.S | re.I)
-    tags_match = re.search(r"TAGS:\s*(.*?)(?:\n|$|CONTENT:)", markdown, re.S | re.I)
-    content_match = re.search(r"CONTENT:\s*(.*)", markdown, re.S | re.I)
+    # 0. 彻底物理剔除包含在 <think>...</think> 标签内的深度思考/推理过程（包括未闭合的 <think> 推理块），确保绝对不会被误判为标题或正文
+    markdown = re.sub(r"<think>.*?(?:</think>|$)", "", markdown, flags=re.S | re.I).strip()
+    
+    # 1. 暴力预清理前导客套话：如果在开始位置有 "好的，已为您..." 等并且包含了 TITLE: 标志，我们把 TITLE: 之前的内容剪掉
+    pre_match = re.search(r"(?:\*?\*?(?:TITLE|标题)\*?\*?[:：]?)", markdown, re.I)
+    if pre_match:
+        markdown = markdown[pre_match.start():]
+    
+    # 2. 用正则定位四大结构块 (兼容 Markdown 加粗、中英文冒号缺失、中英文标签、常见拼写错误)
+    title_match = re.search(r"\*?\*?(?:TITLE|TITTLE|标题)\*?\*?[:：]?\s*(.*?)(?:\n|$|\*?\*?(?:SUMMARY|SUMMERY|摘要)\*?\*?[:：]?)", markdown, re.S | re.I)
+    summary_match = re.search(r"\*?\*?(?:SUMMARY|SUMMERY|摘要)\*?\*?[:：]?\s*(.*?)(?:\n|$|\*?\*?(?:TAGS|标签)\*?\*?[:：]?)", markdown, re.S | re.I)
+    tags_match = re.search(r"\*?\*?(?:TAGS|标签)\*?\*?[:：]?\s*(.*?)(?:\n|$|\*?\*?(?:CONTENT|CONTENTS|正文)\*?\*?[:：]?)", markdown, re.S | re.I)
+    content_match = re.search(r"\*?\*?(?:CONTENT|CONTENTS|正文)\*?\*?[:：]?\s*(.*)", markdown, re.S | re.I)
     
     title = title_match.group(1).strip() if title_match else ""
     if not title and markdown.strip():
@@ -182,12 +230,30 @@ def _split_title_and_body(markdown: str, fallback_title: str) -> tuple[str, str,
     tags_str = tags_match.group(1).strip() if tags_match else ""
     content = content_match.group(1).strip() if content_match else markdown
     
-    # 暴力去噪：把那些 AI 味儿十足的“欢迎评论”之类的废话直接物理抹除
+    # 3. 兜底策略：如果没有成功用 CONTENT 结构切分（如 AI 未遵守格式），剔除首部客套话
+    if not content_match:
+        if "#" in content:
+            parts = content.split("#", 1)
+            # 如果 # 号之前包含少于 200 字的前言客套话，直接丢弃
+            if len(parts[0].strip()) < 200:
+                content = "#" + parts[1]
+                
+    # 4. 暴力去噪：把那些 AI 味儿十足的“欢迎评论”、“以上就是我为您...”等客套话、前言、后记、免责声明彻底物理抹除
     noise_patterns = [
         r"欢迎在评论区聊聊你的看法.*",
         r"对此你怎么看？.*",
         r"欢迎在评论区留言.*",
-        r"以上就是今天的分享.*",
+        r"以上就是.*",
+        r"希望这篇.*",
+        r"本篇.*",
+        r"本文章.*",
+        r"免责声明：.*",
+        r"声明：.*",
+        r"（完）.*",
+        r"\(完\).*",
+        r"如果您需要.*",
+        r"好的，已为您.*",
+        r"这是为您.*",
         r"记得点赞关注哦.*",
         r"大家对此有什么看法？.*",
         r"欢迎大家在评论区讨论.*",
@@ -196,7 +262,9 @@ def _split_title_and_body(markdown: str, fallback_title: str) -> tuple[str, str,
         content = re.sub(pattern, "", content, flags=re.S | re.M).strip()
     
     # 清理掉可能残留在 title 里的特殊字符
-    title = title.lstrip("# ").strip("- ").strip("《》").strip()
+    title = title.lstrip("# ").strip("- ").strip("《》").replace("**", "").strip()
+    summary = summary.replace("**", "").strip()
+    
     # 暴力去噪，把 AI 可能带的“标题：”之类的前缀全干掉
     title = re.sub(r"^(标题|TITLE|Title)[:：\s]*", "", title, flags=re.I)
     title = title.strip("《》").strip()
@@ -206,12 +274,49 @@ def _split_title_and_body(markdown: str, fallback_title: str) -> tuple[str, str,
         print(f"警告：原标题太长 ({len(title)}字)，正在强制缩减至30字以内...")
         title = title[:30]
         
+    tags_str = tags_str.replace("**", "")
     tags = [t.strip() for t in tags_str.replace("，", ",").split(",") if t.strip()]
     # 头条宪法第二条：标签最多 5 个
     if len(tags) > 5:
         tags = tags[:5]
     
+    # 5. 代码层保险：检测正文第一个 ### 小标题是否与标题高度相似，相似则自动替换
+    if title:
+        content = _fix_first_subtitle_if_duplicates_title(content, title)
+    
     return title, content, summary, tags
+
+
+def _fix_first_subtitle_if_duplicates_title(content: str, title: str) -> str:
+    """检测正文第一个 ### 小标题与文章标题是否语义重叠，若是则将其替换为更具推进感的叙事节点。"""
+    import re
+    
+    # 找到正文中第一个 ### 小标题
+    subtitle_match = re.search(r"^(### .+)$", content, re.MULTILINE)
+    if not subtitle_match:
+        return content
+    
+    subtitle_text = subtitle_match.group(1).lstrip("#").strip()
+    title_clean = title.strip()
+    
+    # 简单相似度判断：取消空格后，若标题核心字符50%以上出现在小标题中（或反向），视为重复
+    title_chars = set(c for c in title_clean if "\u4e00" <= c <= "\u9fff" or c.isalnum())
+    subtitle_chars = set(c for c in subtitle_text if "\u4e00" <= c <= "\u9fff" or c.isalnum())
+    
+    if not title_chars or not subtitle_chars:
+        return content
+    
+    intersection = title_chars & subtitle_chars
+    # 重叠比例（取两者中较短的作为分母，更敏感）
+    overlap_ratio = len(intersection) / min(len(title_chars), len(subtitle_chars))
+    
+    if overlap_ratio > 0.55:
+        # 自动替换为一个更具推进感的中立小标题（基于原小标题内容推断）
+        replacement_subtitle = f"### 事件全貌"
+        print(f"DEBUG: 小标题与标题重复（重叠率 {overlap_ratio:.0%}），已自动修正: 「{subtitle_text}」→「事件全貌」", flush=True)
+        content = content[:subtitle_match.start()] + replacement_subtitle + content[subtitle_match.end():]
+    
+    return content
 
 
 def get_topic_id(topic: Topic) -> str:
@@ -232,7 +337,7 @@ def find_existing_draft(settings: Settings, topic: Topic) -> Path | None:
 
 
 def clean_image_url(url: str) -> str:
-    """对常见平台的图片链接做“原图还原”，去除各种低清/裁剪后缀。"""
+    """对常见平台的图片链接做“原图还原”，去除各种低清/裁剪/水印后缀。"""
     import re
     # 1. 微博图片还原原图 (/orj360/, /mw690/ 替换为 /large/)
     if "weibo.com" in url or "sinaimg.cn" in url:
@@ -241,10 +346,20 @@ def clean_image_url(url: str) -> str:
     elif "xiaohongshu.com" in url or "xhscdn.com" in url:
         if "?" in url:
             url = url.split("?")[0]
-    # 3. 字节系/头条系图片 (去除后缀 params)
-    elif "pstatp.com" in url or "byteimg.com" in url:
-        if "~" in url:
-            url = re.sub(r"~tplv-.*$", "", url)
+    # 3. 字节系/今日头条系图片清洗
+    elif "pstatp.com" in url or "byteimg.com" in url or "toutiaoimg.com" in url or "toutiaoimg.cn" in url:
+        # 废弃的老域名换成新域名
+        url = re.sub(r"p\d+\.pstatp\.com", "p3.toutiaoimg.com", url)
+        # 如果是带 sign 的安全链接，绝对不能动它的参数和域名！
+        if "-sign.toutiaoimg" not in url:
+            # 普通 pN.toutiaoimg 域，统一换到 p3
+            url = re.sub(r"p\d+\.toutiaoimg\.(com|cn)", "p3.toutiaoimg.com", url)
+            # 去掉图片 CDN 的裁剪/水印 spec（波浪线后的参数）
+            if "~" in url:
+                url = re.sub(r"~.*$", "", url)
+            # 去掉 ?x-signature= 等 URL 签名参数
+            if "?" in url:
+                url = url.split("?")[0]
     return url
 
 
@@ -305,8 +420,10 @@ def save_draft(
     drafts_dir = settings.output_dir / "drafts"
     drafts_dir.mkdir(parents=True, exist_ok=True)
     topic_id = get_topic_id(topic)
-    markdown_path = drafts_dir / f"draft-{topic_id}.md"
-    metadata_path = drafts_dir / f"draft-{topic_id}.json"
+    # 每个账号用独立的草稿文件，防止多账号互相覆盖
+    safe_account = (account_name or "default").replace("/", "_").replace("\\", "_")
+    markdown_path = drafts_dir / f"draft-{topic_id}-{safe_account}.md"
+    metadata_path = drafts_dir / f"draft-{topic_id}-{safe_account}.json"
     title, body_raw, summary_ai, tags_ai = _split_title_and_body(markdown, topic.title)
     
     # 直接使用原文自带的图片作为素材
@@ -316,19 +433,24 @@ def save_draft(
         else ([topic.cover] if topic.cover else [])
     )
     source_image_paths = list(article.image_paths) if article else []
-    image_pairs = _prepare_draft_image_pairs(settings, topic_id, source_image_urls, source_image_paths)
+    # 传入账号名，确保不同账号使用独立图片子目录，防止互相覆盖
+    image_pairs = _prepare_draft_image_pairs(settings, topic_id, source_image_urls, source_image_paths, account_name=safe_account)
     
     all_image_urls = [url for url, _ in image_pairs]
     all_image_paths = [path for _, path in image_pairs]
     
     # 画质初筛兜底机制：若没有任何图片成功下载或生成，触发 AI 绘制一张封面图
+    no_cover = False
     if not all_image_paths:
         print("警告：没有在草稿中找到任何可用图片，正在触发 AI 兜底绘制封面图...")
         fallback_prompt = f"A beautiful conceptual illustration representing the news topic: {topic.title}"
-        url, path = _generate_ai_image(settings, topic_id, f"{fallback_prompt}, {settings.image_style_modifier}", 0)
+        url, path = _generate_ai_image(settings, f"{topic_id}-{safe_account}", f"{fallback_prompt}, {settings.image_style_modifier}", 0)
         if url and path:
             all_image_urls.append(url)
             all_image_paths.append(path)
+        else:
+            # 话题原文无图 + AI 兜底也失败 → 报错，不允许无封面
+            raise RuntimeError("话题原文无图且 AI 兜底绘图也失败，系统不允许无封面发布！")
             
     # 智能均匀插图
     body = _distribute_images_in_body(body_raw, all_image_urls)
@@ -354,6 +476,7 @@ def save_draft(
                 "topic": topic.to_dict(),
                 "image_urls": all_image_urls,
                 "image_paths": [str(path) for path in all_image_paths],
+                "no_cover": no_cover,
                 "category": settings.toutiao_category,
                 "account": account_name or "default",
                 "created_at": datetime.now().isoformat(),
@@ -399,6 +522,7 @@ def _prepare_draft_image_pairs(
     topic_id: str,
     image_urls: list[str],
     image_paths: list[Path],
+    account_name: str = "default",
 ) -> list[tuple[str, Path]]:
     pairs: list[tuple[str, Path]] = []
     seen_hashes: set[str] = set()
@@ -407,9 +531,11 @@ def _prepare_draft_image_pairs(
     for index, url in enumerate(image_urls):
         if not url or not url.startswith(("http://", "https://")):
             continue
+        # 优先直接复用已下载的原文图片（共享读，无需重新下载）
         path = image_paths[index] if index < len(image_paths) else None
         if not path or not path.exists():
-            path = _download_draft_image(settings, topic_id, url, index)
+            # 账号隔离：每个账号独立下载到自己的子目录，防止不同账号互相覆盖同名文件
+            path = _download_draft_image(settings, topic_id, url, index, account_name=account_name)
         if not path or not path.exists() or not _is_draft_image_suitable(path):
             continue
         content_hash = _file_sha256(path)
@@ -426,8 +552,9 @@ def _prepare_draft_image_pairs(
     return pairs
 
 
-def _download_draft_image(settings: Settings, topic_id: str, url: str, index: int) -> Path | None:
-    images_dir = settings.output_dir / "drafts" / "images" / topic_id
+def _download_draft_image(settings: Settings, topic_id: str, url: str, index: int, account_name: str = "default") -> Path | None:
+    # 账号隔离子目录：不同账号的草稿图片各存各的，避免并发写入时互相覆盖
+    images_dir = settings.output_dir / "drafts" / "images" / topic_id / account_name
     images_dir.mkdir(parents=True, exist_ok=True)
     try:
         # 对原 URL 进行多平台原图还原清洗

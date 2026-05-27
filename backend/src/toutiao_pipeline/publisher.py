@@ -182,6 +182,7 @@ def publish_draft(
     image_pairs = _prepare_publish_image_pairs(
         metadata.get("image_urls", []),
         [Path(p) for p in metadata.get("image_paths", [])],
+        settings,
     )
     image_urls = [url for url, _ in image_pairs]
     image_paths = [path for _, path in image_pairs]
@@ -229,7 +230,7 @@ def publish_draft(
             _fill_category(page, category)
             
             # 封面图逻辑保持稳健
-            _set_publication_options(page, image_paths)
+            _set_publication_options(page, image_paths, no_cover=metadata.get("no_cover", False))
             
             _wait_for_autosave(page)
 
@@ -501,7 +502,7 @@ def _fill_body(page, body_html: str, body_markdown: str) -> None:
     raise RuntimeError("没有找到正文编辑器，请检查发布页选择器。")
 
 
-def _set_publication_options(page, image_paths: list[str]) -> None:
+def _set_publication_options(page, image_paths: list[str], no_cover: bool = False) -> None:
     # 这里我按照头条的“最新合规要求”来，把该勾的勾上，该撤的撤掉
     print("正在配置发布选项（原创、广告、声明、微头条）...")
     
@@ -577,9 +578,10 @@ def _set_publication_options(page, image_paths: list[str]) -> None:
                 print("已选择：单图封面模式")
             _try_upload_cover_images(page, suitable_paths[:1])
         else:
-            print("警告：未找到任何尺寸合规的封面图，将使用头条默认封面逻辑")
+            raise RuntimeError("未找到任何尺寸合规的封面图，系统不允许无封面发布！")
     except Exception as e:
         print(f"封面模式设置异常: {e}")
+        raise
 
 def _fill_summary(page, summary: str) -> None:
     if not summary:
@@ -637,6 +639,7 @@ def _fill_category(page, category: str) -> None:
 def _prepare_publish_image_pairs(
     image_urls: list[Any] | None,
     image_paths: list[Path],
+    settings: Settings | None = None,
 ) -> list[tuple[str, Path]]:
     remote_urls = _normalize_remote_image_urls(image_urls)
     pairs: list[tuple[str, Path]] = []
@@ -644,6 +647,19 @@ def _prepare_publish_image_pairs(
     seen_urls: set[str] = set()
 
     for index, path in enumerate(image_paths):
+        # 核心改进：物理兼容绝对路径不一致，如果在当前环境找不到，尝试根据 drafts/images 或 articles/images 重建定位
+        if not path.exists() and settings is not None:
+            p_str = str(path)
+            for marker in ("drafts\\images", "drafts/images", "articles\\images", "articles/images"):
+                if marker in p_str:
+                    subpath = p_str.split(marker, 1)[1].lstrip("\\/")
+                    marker_parts = marker.replace("\\", "/").split("/")
+                    reconstructed = settings.output_dir.joinpath(*marker_parts).joinpath(*subpath.replace("\\", "/").split("/"))
+                    if reconstructed.exists():
+                        print(f"DEBUG: 成功物理修复本地图片路径，自 {path} 修正为 {reconstructed}", flush=True)
+                        path = reconstructed
+                        break
+
         if not path.exists() or not _is_local_image_publishable(path):
             continue
         content_hash = _file_sha256(path)
@@ -717,7 +733,7 @@ def _upload_images_and_get_internal_urls(page, image_paths, image_urls):
             }
             const blob = new Blob([bytes], { type: mime });
             const form = new FormData();
-            form.append("image", blob, filename);
+            form.append("upfile", blob, filename);
             const resp = await fetch(uploadUrl, {
                 method: "POST",
                 body: form,

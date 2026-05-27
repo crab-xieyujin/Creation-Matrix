@@ -8,6 +8,6 @@ echo    Toutiao Matrix Control Center Starting
 echo ==========================================
 echo.
 echo [1/1] Launching Services (Backend + Frontend)...
-npm run dev
+npx.cmd concurrently ".venv\Scripts\python.exe -X utf8 backend/run_api.py" "cd frontend && npm.cmd run dev"
 pause
 endlocal

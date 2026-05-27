@@ -274,20 +274,56 @@ type TaskStatus = {
   updated_at: string;
 };
 
+type LoopStatus = {
+  running: boolean;
+  phase: "idle" | "publishing" | "waiting" | "stopped";
+  round: number;
+  round_started_at?: string;
+  next_round_at?: string;
+  current_account?: string | null;
+  accounts_status?: Record<string, "pending" | "running" | "success" | "failed">;
+};
+
+function useCountdown(targetIso: string | null | undefined): string {
+  const [display, setDisplay] = React.useState("");
+  React.useEffect(() => {
+    if (!targetIso) { setDisplay(""); return; }
+    const tick = () => {
+      const diff = Math.max(0, new Date(targetIso).getTime() - Date.now());
+      const h = Math.floor(diff / 3600000);
+      const m = Math.floor((diff % 3600000) / 60000);
+      const s = Math.floor((diff % 60000) / 1000);
+      if (h > 0) setDisplay(`${h}h ${m}m ${s}s`);
+      else if (m > 0) setDisplay(`${m}m ${s}s`);
+      else setDisplay(`${s}s`);
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [targetIso]);
+  return display;
+}
+
 export default function Dashboard() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [hotspotChannels, setHotspotChannels] = useState<HotspotChannel[]>([]);
   const [hotspotData, setHotspotData] = useState<HotspotData>({});
   const [loading, setLoading] = useState(false);
+  const [hotspotsLoading, setHotspotsLoading] = useState(false);
   const [expandedRadarId, setExpandedRadarId] = useState<string | null>(null);
   const [hasInitializedRadar, setHasInitializedRadar] = useState(false);
   
   // 运行中的任务状态
   const [runningTasks, setRunningTasks] = useState<Record<string, TaskStatus>>({});
-  
+
   // 历史记录 Tab 过滤
   const [activeTab, setActiveTab] = useState("all");
+
+  // 连续轮询状态
+  const [loopStatus, setLoopStatus] = useState<LoopStatus>({ running: false, phase: "idle", round: 0 });
+  const loopPollingRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  const countdown = useCountdown(loopStatus.phase === "waiting" ? loopStatus.next_round_at : null);
 
   // 账号编辑状态
   const [isDialogOpen, setIsDialogOpen] = useState(false);
@@ -311,28 +347,43 @@ export default function Dashboard() {
 
   async function fetchData() {
     setLoading(true);
+    setHotspotsLoading(true);
     try {
-      const [accRes, histRes, hotspotChannelRes, hotspotDataRes] = await Promise.all([
+      // 1. 先并发加载核心面板数据（账号和历史记录，从本地JSON加载，速度在数毫秒到十毫秒级）
+      const [accRes, histRes, hotspotChannelRes] = await Promise.all([
         axios.get<Account[]>(`${API_BASE}/api/accounts`),
         axios.get<HistoryItem[]>(`${API_BASE}/api/history`),
         axios.get<HotspotChannel[]>(`${API_BASE}/api/hotspots/channels`),
-        axios.get<HotspotData>(`${API_BASE}/api/hotspots/data`),
       ]);
-      const nextRadarTopics = aggregateHotspots(hotspotChannelRes.data, hotspotDataRes.data);
       setAccounts(accRes.data);
       setHistory(histRes.data);
       setHotspotChannels(hotspotChannelRes.data);
-      setHotspotData(hotspotDataRes.data);
-      if (!hasInitializedRadar && nextRadarTopics.length > 0) {
-        setExpandedRadarId(nextRadarTopics[0].id);
-        setHasInitializedRadar(true);
-      } else if (expandedRadarId && !nextRadarTopics.some((item) => item.id === expandedRadarId)) {
-        setExpandedRadarId(null);
-      }
-    } catch {
-      toast.error("数据加载失败，请检查后端 API 是否已启动");
-    } finally {
+      
+      // 核心数据加载完毕，立即取消全局 Loading，让账号面板和写手栏立即可用！
       setLoading(false);
+
+      // 2. 异步在后台获取“全网热点”数据，不再阻塞整个页面的核心功能
+      try {
+        const hotspotDataRes = await axios.get<HotspotData>(`${API_BASE}/api/hotspots/data`);
+        setHotspotData(hotspotDataRes.data);
+        const nextRadarTopics = aggregateHotspots(hotspotChannelRes.data, hotspotDataRes.data);
+        if (!hasInitializedRadar && nextRadarTopics.length > 0) {
+          setExpandedRadarId(nextRadarTopics[0].id);
+          setHasInitializedRadar(true);
+        } else if (expandedRadarId && !nextRadarTopics.some((item) => item.id === expandedRadarId)) {
+          setExpandedRadarId(null);
+        }
+      } catch (err) {
+        console.error("热点数据加载失败", err);
+        toast.error("热点数据加载失败，部分渠道抓取可能超时");
+      } finally {
+        setHotspotsLoading(false);
+      }
+
+    } catch (err) {
+      toast.error("核心数据加载失败，请检查后端 API 是否已启动");
+      setLoading(false);
+      setHotspotsLoading(false);
     }
   }
 
@@ -344,6 +395,52 @@ export default function Dashboard() {
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 轮询 loop 状态（每 3 秒）
+  const fetchLoopStatus = React.useCallback(async () => {
+    try {
+      const res = await axios.get<LoopStatus>(`${API_BASE}/api/run-loop/status`);
+      setLoopStatus(res.data);
+    } catch { /* silent */ }
+  }, []);
+
+  React.useEffect(() => {
+    void fetchLoopStatus();
+  }, [fetchLoopStatus]);
+
+  React.useEffect(() => {
+    if (loopStatus.running) {
+      loopPollingRef.current = setInterval(() => void fetchLoopStatus(), 3000);
+    } else {
+      if (loopPollingRef.current) {
+        clearInterval(loopPollingRef.current);
+        loopPollingRef.current = null;
+      }
+    }
+    return () => {
+      if (loopPollingRef.current) clearInterval(loopPollingRef.current);
+    };
+  }, [loopStatus.running, fetchLoopStatus]);
+
+  const handleStartLoop = async () => {
+    try {
+      await axios.post(`${API_BASE}/api/run-loop`, null, { params: { interval: 1.0 } });
+      toast.success("轮询已启动，将依次执行所有账号，间隔 1 小时");
+      setTimeout(() => void fetchLoopStatus(), 1000);
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || "启动失败");
+    }
+  };
+
+  const handleStopLoop = async () => {
+    try {
+      await axios.post(`${API_BASE}/api/run-loop/stop`);
+      toast.info("停止信号已发送，当前账号执行完毕后停止");
+      setTimeout(() => void fetchLoopStatus(), 1000);
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || "停止失败");
+    }
+  };
 
   const handleRun = async (accountName: string | null = null, index: number = 0) => {
     setLoading(true);
@@ -488,43 +585,96 @@ export default function Dashboard() {
                 <div className="flex items-center justify-between">
                   <div>
                     <h2 className="text-base font-semibold text-slate-900">账号矩阵 (Accounts)</h2>
-                    <p className="text-xs text-slate-500">管理异质化定位的头条媒体账号 (最多 5 个)</p>
+                    <p className="text-xs text-slate-500">管理异质化定位的头条媒体账号 (最多 6 个)</p>
                   </div>
-                  <Button onClick={() => handleRun()} disabled={loading} className="h-8 bg-indigo-600 text-xs hover:bg-indigo-700">
-                    <Play className="mr-2 h-3 w-3" /> 开启轮询
-                  </Button>
+                  {/* 轮询控制 */}
+                  {loopStatus.running ? (
+                    <div className="flex items-center gap-3">
+                      {/* 状态pill */}
+                      {loopStatus.phase === "waiting" ? (
+                        <div className="flex items-center gap-1.5 rounded-full bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-700 border border-amber-200">
+                          <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+                          下轮 {countdown}
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5 rounded-full bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 border border-indigo-200">
+                          <span className="h-1.5 w-1.5 rounded-full bg-indigo-500 animate-pulse" />
+                          第 {loopStatus.round} 轮 · {loopStatus.current_account ?? "准备中"}
+                        </div>
+                      )}
+                      <Button
+                        onClick={handleStopLoop}
+                        variant="outline"
+                        className="h-8 border-rose-200 bg-rose-50 text-xs text-rose-600 hover:bg-rose-600 hover:text-white hover:border-rose-600 transition-all"
+                      >
+                        <span className="mr-1.5 h-2 w-2 rounded-sm bg-rose-500 inline-block" />
+                        停止轮询
+                      </Button>
+                    </div>
+                  ) : (
+                    <Button onClick={handleStartLoop} className="h-8 bg-indigo-600 text-xs hover:bg-indigo-700">
+                      <Play className="mr-2 h-3 w-3" /> 开启轮询
+                    </Button>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5">
-                  {Array.from({ length: 5 }).map((_, i) => {
+                {/* 轮次账号状态条（运行时展示） */}
+                {loopStatus.running && loopStatus.accounts_status && (
+                  <div className="flex flex-wrap gap-2 rounded-xl border border-indigo-100 bg-indigo-50/40 px-4 py-3">
+                    {Object.entries(loopStatus.accounts_status).map(([name, st]) => {
+                      const colors: Record<string, string> = {
+                        pending: "bg-slate-100 text-slate-400 border-slate-200",
+                        running: "bg-indigo-100 text-indigo-700 border-indigo-300 animate-pulse",
+                        success: "bg-green-100 text-green-700 border-green-300",
+                        failed:  "bg-rose-100 text-rose-600 border-rose-300",
+                      };
+                      const icons: Record<string, string> = {
+                        pending: "○", running: "⟳", success: "✓", failed: "✗",
+                      };
+                      return (
+                        <span key={name} className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-all ${colors[st] ?? colors.pending}`}>
+                          <span>{icons[st] ?? "○"}</span>
+                          {name}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
+                  {Array.from({ length: 6 }).map((_, i) => {
                     const account = accounts[i];
                     if (account) {
                       return (
-                        <Card key={account.name} className="group flex flex-col border-slate-200 bg-white p-4 shadow-none transition-all hover:border-indigo-200 hover:shadow-sm">
-                          <div className="mb-3 flex items-start justify-between">
-                            <div className="min-w-0">
+                        <Card 
+                          key={account.name} 
+                          className="group flex flex-col justify-between border-slate-200 bg-gradient-to-b from-white to-slate-50/30 p-4 shadow-none transition-all duration-300 ease-out hover:-translate-y-1 hover:border-indigo-300 hover:shadow-md hover:shadow-indigo-500/5"
+                        >
+                          <div className="mb-3 flex items-start justify-between gap-1.5">
+                            <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1.5">
-                                <h3 className="truncate text-sm font-bold text-slate-900">{account.name}</h3>
+                                <h3 className="truncate text-sm font-bold text-slate-800 transition-colors group-hover:text-indigo-950">{account.name}</h3>
                                 <button
                                   onClick={() => openEditDialog(account)}
-                                  className="opacity-0 transition-opacity group-hover:opacity-100"
+                                  className="opacity-0 transition-opacity duration-200 group-hover:opacity-100 cursor-pointer"
+                                  title="编辑账号"
                                 >
                                   <Settings2 className="h-3 w-3 text-slate-400 hover:text-indigo-600" />
                                 </button>
                               </div>
-                              <Badge variant="secondary" className="mt-1 border-none bg-slate-100 px-1.5 py-0 text-[10px] font-normal text-slate-500">
+                              <Badge variant="secondary" className="mt-1 border-none bg-slate-100/80 px-1.5 py-0 text-[10px] font-normal text-slate-500 group-hover:bg-indigo-50 group-hover:text-indigo-600 transition-colors duration-300">
                                 {account.config_override?.toutiao_category || "General"}
                               </Badge>
                             </div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-1.5 shrink-0">
                               <button
                                 onClick={() => handleInitLogin(account.name)}
-                                className="rounded bg-slate-50 p-1 text-slate-400 hover:bg-indigo-50 hover:text-indigo-600"
+                                className="rounded bg-slate-50 p-1 text-slate-400 hover:bg-indigo-50 hover:text-indigo-600 transition-colors cursor-pointer"
                                 title="登录/维护状态"
                               >
                                 <Key className="h-3 w-3" />
                               </button>
-                              <div className={`h-2 w-2 shrink-0 rounded-full ${account.enabled ? "bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.6)]" : "bg-slate-300"}`} />
+                              <div className={`h-2 w-2 shrink-0 rounded-full transition-all duration-300 ${account.enabled ? "bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.6)]" : "bg-slate-300"}`} />
                             </div>
                           </div>
 
@@ -534,7 +684,7 @@ export default function Dashboard() {
                               disabled={loading}
                               variant="outline"
                               size="sm"
-                              className="h-8 w-full border-indigo-100 text-[11px] font-medium text-indigo-600 hover:bg-indigo-50 hover:text-indigo-700"
+                              className="h-8 w-full border-indigo-100 bg-indigo-50/20 text-[11px] font-semibold text-indigo-600 hover:bg-indigo-600 hover:text-white hover:border-indigo-600 hover:shadow-sm transition-all duration-200 cursor-pointer"
                             >
                               Run Account
                             </Button>
@@ -542,17 +692,28 @@ export default function Dashboard() {
                         </Card>
                       );
                     }
+                    const isAddable = i === (accounts.length || 0);
                     return (
                       <Card
                         key={`empty-${i}`}
-                        onClick={() => i === (accounts.length || 0) && openEditDialog(null)}
-                        className={`flex flex-col items-center justify-center border-dashed border-slate-200 bg-slate-50/30 p-4 shadow-none transition-colors ${i === (accounts.length || 0) ? "cursor-pointer hover:bg-indigo-50/50 hover:border-indigo-200" : ""}`}
+                        onClick={() => isAddable && openEditDialog(null)}
+                        className={`group flex flex-col items-center justify-center border-dashed p-4 shadow-none transition-all duration-300 ${
+                          isAddable
+                            ? "border-slate-200 bg-slate-50/30 cursor-pointer hover:bg-indigo-50/30 hover:border-indigo-300 hover:shadow-sm"
+                            : "border-slate-100 bg-slate-50/10 opacity-40 cursor-not-allowed"
+                        }`}
                       >
-                        <div className={`rounded-full p-2 ${i === (accounts.length || 0) ? "bg-indigo-100 text-indigo-600" : "bg-slate-100 text-slate-300"} `}>
-                          {i === (accounts.length || 0) ? <Plus className="h-3 w-3" /> : <Zap className="h-3 w-3" />}
+                        <div className={`rounded-full p-2 transition-all duration-300 ${
+                          isAddable
+                            ? "bg-indigo-50 text-indigo-600 group-hover:scale-110 group-hover:rotate-90 group-hover:bg-indigo-100"
+                            : "bg-slate-50 text-slate-300"
+                        } `}>
+                          {isAddable ? <Plus className="h-3.5 w-3.5 transition-transform duration-300" /> : <Zap className="h-3.5 w-3.5" />}
                         </div>
-                        <span className="mt-2 text-[10px] font-medium text-slate-400">
-                          {i === (accounts.length || 0) ? "添加新账号" : "待分配槽位"}
+                        <span className={`mt-2 text-[10px] font-medium transition-colors duration-300 ${
+                          isAddable ? "text-slate-400 group-hover:text-indigo-600" : "text-slate-300"
+                        }`}>
+                          {isAddable ? "添加新账号" : "待分配槽位"}
                         </span>
                       </Card>
                     );
@@ -603,7 +764,12 @@ export default function Dashboard() {
                 <CardHeader className="border-b bg-indigo-50/20 px-6 py-4">
                   <div className="flex items-center justify-between">
                     <CardTitle className="text-base font-semibold text-indigo-900">全网热点</CardTitle>
-                    <TrendingUp className="h-4 w-4 text-indigo-600" />
+                    <div className="flex items-center gap-2">
+                      {hotspotsLoading && (
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-600" />
+                      )}
+                      <TrendingUp className="h-4 w-4 text-indigo-600" />
+                    </div>
                   </div>
                 </CardHeader>
                 <CardContent className="flex-1 overflow-hidden p-0">

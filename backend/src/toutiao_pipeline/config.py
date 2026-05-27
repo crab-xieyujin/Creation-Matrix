@@ -62,9 +62,37 @@ class ToutiaoAccount:
     config_override: dict[str, Any] = field(default_factory=dict)
 
 
+def _resolve_oai_config() -> tuple[str, str, str]:
+    """按优先级回退解析 openai_* 三件套：OPENAI > MINIMAX > DOUBAO"""
+    import os
+    oai_key = (
+        os.getenv("OPENAI_API_KEY", "").strip()
+        or os.getenv("MINIMAX_API_KEY", "").strip()
+        or os.getenv("DOUBAO_API_KEY", "").strip()
+    )
+    minimax_active = bool(os.getenv("MINIMAX_API_KEY", "").strip())
+    doubao_active = bool(os.getenv("DOUBAO_API_KEY", "").strip())
+    oai_base = (
+        os.getenv("OPENAI_BASE_URL", "").strip()
+        or (os.getenv("MINIMAX_BASE_URL", "").strip() if minimax_active else "")
+        or (os.getenv("DOUBAO_BASE_URL", "").strip() if doubao_active else "")
+        or "https://api.openai.com/v1"
+    ).rstrip("/")
+    oai_model = (
+        os.getenv("OPENAI_MODEL", "").strip()
+        or (os.getenv("MINIMAX_MODEL", "").strip() if minimax_active else "")
+        or (os.getenv("DOUBAO_MODEL", "").strip() if doubao_active else "")
+        or "gpt-4o-mini"
+    )
+    return oai_key, oai_base, oai_model
+
+
 def load_settings() -> Settings:
-    load_dotenv()
+    from dotenv import find_dotenv
+    load_dotenv(find_dotenv())
     output_dir = Path(os.getenv("OUTPUT_DIR", "output")).resolve()
+    # openai_* 按优先级自动回退 OPENAI > MINIMAX > DOUBAO
+    _oai_key, _oai_base, _oai_model = _resolve_oai_config()
     return Settings(
         hotlist_provider=os.getenv("HOTLIST_PROVIDER", "toutiao-official"),
         hotlist_api_url=os.getenv(
@@ -80,9 +108,9 @@ def load_settings() -> Settings:
             item.lower() for item in _csv("ARTICLE_SOURCE_ALLOWLIST")
         ],
         article_timeout_seconds=int(os.getenv("ARTICLE_TIMEOUT_SECONDS", "30")),
-        openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
-        openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
-        openai_model=os.getenv("OPENAI_MODEL", "gpt-5.4-mini"),
+        openai_api_key=_oai_key,
+        openai_base_url=_oai_base,
+        openai_model=_oai_model,
         openai_timeout_seconds=int(os.getenv("OPENAI_TIMEOUT_SECONDS", "120")),
         prompt_template=Path(
             os.getenv("PROMPT_TEMPLATE", "prompts/rewrite_prompt.txt")

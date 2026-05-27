@@ -3,12 +3,12 @@
   "version": "1.0.0",
   "description": "头条矩阵控制中心 - 全栈自动化平台",
   "scripts": {
-    "dev:backend": "python -X utf8 backend/run_api.py",
-    "dev:frontend": "cd frontend && npm run dev",
-    "dev:auto": "python -X utf8 scripts/auto_loop.py",
-    "dev": "npx concurrently \"npm run dev:backend\" \"npm run dev:frontend\" \"npm run dev:auto\"",
-    "check:encoding": "python -X utf8 scripts/check_encoding.py",
-    "install:all": "pip install -e ./backend && cd frontend && npm install"
+    "dev:backend": ".venv\\Scripts\\python.exe -X utf8 backend/run_api.py",
+    "dev:frontend": "cd frontend && npm.cmd run dev",
+    "dev:auto": ".venv\\Scripts\\python.exe -X utf8 scripts/auto_loop.py",
+    "dev": "npx.cmd concurrently \"npm.cmd run dev:backend\" \"npm.cmd run dev:frontend\" \"npm.cmd run dev:auto\"",
+    "check:encoding": ".venv\\Scripts\\python.exe -X utf8 scripts/check_encoding.py",
+    "install:all": ".venv\\Scripts\\pip.exe install -e ./backend && cd frontend && npm.cmd install"
   },
   "dependencies": {
     "concurrently": "^8.2.2"

@@ -14,6 +14,14 @@ class Topic:
     source: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.url:
+            if "?" in self.url:
+                self.url = self.url.split("?")[0]
+            if "#" in self.url:
+                self.url = self.url.split("#")[0]
+            self.url = self.url.strip()
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 

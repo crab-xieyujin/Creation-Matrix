@@ -807,7 +807,7 @@ export default function TopicsPage() {
       <Dialog open={isMonitorOpen} onOpenChange={setIsMonitorOpen}>
         <DialogContent className="bg-white border-none shadow-xl max-w-lg rounded-2xl">
           <DialogHeader>
-            <DialogTitle className="text-base font-bold text-slate-800 flex items-center justify-between">
+            <DialogTitle className="text-base font-bold text-slate-800 flex items-center justify-between pr-8">
               <div className="flex items-center gap-1.5">
                 <Settings className="h-4.5 w-4.5 text-indigo-600" />
                 大V监控配置中心

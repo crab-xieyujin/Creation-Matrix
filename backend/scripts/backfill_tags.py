@@ -12,6 +12,8 @@ from toutiao_pipeline.config import load_settings
 
 def parse_json_array(content: str) -> list:
     content = content.strip()
+    import re
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
     if "```json" in content:
         content = content.split("```json", 1)[1].split("```", 1)[0].strip()
     elif "```" in content:
@@ -92,6 +94,7 @@ def main():
             )
             response.raise_for_status()
             content = response.json()["choices"][0]["message"]["content"].strip()
+            print("AI Response:", content)
             tags_list = parse_json_array(content)
 
             if isinstance(tags_list, list) and len(tags_list) == len(batch):
@@ -101,7 +104,7 @@ def main():
                         # 保留原有标签
                         existing_str = t["tags"]
                         existing = [x.strip() for x in existing_str.split(",") if x.strip()] if existing_str else []
-                        combined = list(set(existing + [str(x) for x in assigned_tags]))
+                        combined = list(set(existing + [str(x) for x in assigned_tags if str(x).strip().lower() != "label"]))
                         combined_str = ",".join(combined)
 
                         # 更新 raw

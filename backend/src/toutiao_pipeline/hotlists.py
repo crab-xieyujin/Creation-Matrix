@@ -41,6 +41,12 @@ def fetch_topics(settings: Settings) -> list[Topic]:
         topics: list[Topic] = []
         for platform, items in all_data.items():
             for item in items:
+                # 先给每条话题注入基础来源标签，即使后续 AI 打标失败也保证有标签可过滤
+                base_tags = list(set(["榜单监控", platform]))
+                existing_tags = item.get("tags") or []
+                if isinstance(existing_tags, str):
+                    existing_tags = [t.strip() for t in existing_tags.split(",") if t.strip()]
+                item["tags"] = list(set(existing_tags + base_tags))
                 topics.append(
                     Topic(
                         title=str(item.get("title", "")).strip(),
@@ -133,7 +139,9 @@ def _load_recent_draft_refs(settings: Settings) -> list[dict[str, str]]:
 
 
 def _parse_json_array(content: str) -> list:
-    content = content.strip()
+    import re as _re
+    # 剥掉 MiniMax/DeepSeek 等推理模型的 <think>...</think> 思维链，避免 JSON 解析失败
+    content = _re.sub(r"<think>.*?</think>", "", content, flags=_re.S | _re.I).strip()
     if "```json" in content:
         content = content.split("```json", 1)[1].split("```", 1)[0].strip()
     elif "```" in content:

@@ -55,11 +55,41 @@ def init_db(db_path: Path) -> None:
     conn.close()
 
 
+GENERIC_TAGS = {"大V监控", "榜单监控", "今日头条", "社会", "财经", "科技", "娱乐", "体育", "民生", "生活", "热点", "新闻", "label", "toutiao", "抖音", "网易", "腾讯", "百度", "搜狐", "头条"}
+
+def _get_specific_tags(tags_str: str | None) -> set[str]:
+    if not tags_str:
+        return set()
+    return {t.strip() for t in tags_str.split(",") if t.strip() and t.strip() not in GENERIC_TAGS}
+
+def _bigrams(s: str) -> set[str]:
+    if not s: return set()
+    if len(s) < 2: return {s}
+    return {s[i:i+2] for i in range(len(s)-1)}
+
+def _are_topics_similar(t1_title: str, t1_tags: str, t2_title: str, t2_tags: str) -> bool:
+    s1 = _get_specific_tags(t1_tags)
+    s2 = _get_specific_tags(t2_tags)
+    if s1 and s2 and (s1 & s2):
+        return True
+    
+    b1 = _bigrams(t1_title)
+    b2 = _bigrams(t2_title)
+    if b1 and b2:
+        sim = len(b1 & b2) / len(b1 | b2)
+        if sim >= 0.35:
+            return True
+    return False
+
 def save_topics_to_db(db_path: Path, topics: list[Topic], default_source_type: str = "daily_channel") -> int:
-    """批量去重入库话题。"""
+    """批量去重入库话题，支持相似话题去重并保留高热度。"""
     init_db(db_path)
     conn = get_db_connection(db_path)
     cursor = conn.cursor()
+    
+    # 预加载最近 3 天的话题用于判重
+    cursor.execute("SELECT id, title, tags, raw FROM topics WHERE created_at >= datetime('now', '-3 days')")
+    recent_topics = [dict(row) for row in cursor.fetchall()]
     
     inserted_count = 0
     for topic in topics:
@@ -74,6 +104,45 @@ def save_topics_to_db(db_path: Path, topics: list[Topic], default_source_type: s
             raw_tags = [item.strip() for item in raw_tags.split(",") if item.strip()]
         tags_str = ",".join(raw_tags)
         
+        is_duplicate = False
+        new_hot = 0
+        try:
+            new_hot = int(topic.raw.get("hot_score") or topic.raw.get("hot") or 0)
+        except Exception:
+            pass
+
+        for rt in recent_topics:
+            if _are_topics_similar(topic.title, tags_str, rt["title"], rt["tags"]):
+                is_duplicate = True
+                
+                rt_hot = 0
+                try:
+                    rt_raw_dict = json.loads(rt["raw"]) if rt["raw"] else {}
+                    rt_hot = int(rt_raw_dict.get("hot_score") or rt_raw_dict.get("hot") or 0)
+                except Exception:
+                    pass
+                
+                # 如果新话题热度更高，我们用新话题替换老话题
+                if new_hot > rt_hot:
+                    try:
+                        cursor.execute(
+                            """
+                            UPDATE topics SET title=?, content=?, url=?, cover=?, source=?, source_type=?, priority=?, tags=?, raw=?
+                            WHERE id=?
+                            """,
+                            (topic.title, topic.raw.get("content", ""), topic.url, topic.cover, topic.source, source_type, priority, tags_str, json.dumps(topic.raw, ensure_ascii=False), rt["id"])
+                        )
+                        # 更新本地缓存，以便后续的新话题与更新后的话题进行对比
+                        rt["title"] = topic.title
+                        rt["tags"] = tags_str
+                        rt["raw"] = json.dumps(topic.raw, ensure_ascii=False)
+                    except Exception as e:
+                        print(f"更新高热度话题 [{topic.title}] 异常: {e}")
+                break
+                
+        if is_duplicate:
+            continue
+            
         try:
             cursor.execute(
                 """
@@ -94,6 +163,12 @@ def save_topics_to_db(db_path: Path, topics: list[Topic], default_source_type: s
             )
             if cursor.rowcount > 0:
                 inserted_count += 1
+                recent_topics.append({
+                    "id": cursor.lastrowid,
+                    "title": topic.title,
+                    "tags": tags_str,
+                    "raw": json.dumps(topic.raw, ensure_ascii=False)
+                })
         except Exception as e:
             print(f"入库话题 [{topic.title}] 异常: {e}")
             
@@ -117,9 +192,19 @@ def get_next_topic_for_account(
     # 7 天期限限制
     time_threshold = (datetime.now() - timedelta(days=days_limit)).strftime("%Y-%m-%d %H:%M:%S")
     
+    # 拉取当前账号最近24小时消费过的话题，用于同账号防重
+    recent_time_threshold = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    cursor.execute("""
+        SELECT t.title, t.tags 
+        FROM topic_consumption c
+        JOIN topics t ON c.topic_id = t.id
+        WHERE c.account_id = ? AND c.consumed_at >= ?
+    """, (account_id, recent_time_threshold))
+    recently_consumed = [dict(row) for row in cursor.fetchall()]
+    
     # 支持多标签匹配，这里使用 SQL LIKE 拼接
     tag_conditions = []
-    params: list[Any] = [account_id, time_threshold]
+    params: list[Any] = [time_threshold]
     
     for tag in target_tags:
         tag_conditions.append("t.tags LIKE ?")
@@ -127,25 +212,37 @@ def get_next_topic_for_account(
         
     tag_clause = f" AND ({' OR '.join(tag_conditions)})" if tag_conditions else ""
     
+    # 修改 SQL 以确保单话题只能被一个账号消费
     sql = f"""
         SELECT t.* 
         FROM topics t
         LEFT JOIN topic_consumption c 
-          ON t.id = c.topic_id AND c.account_id = ?
-        WHERE c.topic_id IS NULL  -- 当前账号未消费过
+          ON t.id = c.topic_id
+        WHERE c.topic_id IS NULL  -- 任何账号均未消费过
           AND t.created_at >= ?   -- 在有效期内
           {tag_clause}
         ORDER BY 
           t.priority ASC,         -- 优先处理 fixed_account (1)
           t.created_at DESC       -- 其次按最新时间排序
-        LIMIT 1
+        LIMIT 50
     """
     
     try:
         cursor.execute(sql, params)
-        row = cursor.fetchone()
-        if row:
+        candidate_rows = cursor.fetchall()
+        for row in candidate_rows:
             result = dict(row)
+            
+            # 严格防撞车：和此账号最近24小时消费的话题做对比
+            is_duplicate = False
+            for rc in recently_consumed:
+                if _are_topics_similar(result["title"], result["tags"], rc["title"], rc["tags"]):
+                    is_duplicate = True
+                    break
+            
+            if is_duplicate:
+                continue
+                
             # 解析 raw 字符串
             try:
                 result["raw"] = json.loads(result["raw"])

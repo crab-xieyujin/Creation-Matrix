@@ -31,7 +31,7 @@ from .compliance import (
 from datetime import datetime
 from .agent_executor import AgentChatError, AgentExecutor
 from .conversations import ConversationStore
-from .generator import generate_markdown, render_prompt, save_draft
+from .generator import generate_markdown, render_prompt, save_draft, edit_draft_with_agent
 from .hotlists import fetch_topics
 from .hotspots.manager import HotspotManager
 from .publisher import publish_draft
@@ -43,6 +43,13 @@ from .db import (
     list_topics_pool,
     add_topic_to_pool,
     delete_topic_from_pool,
+    assign_topic_to_account,
+    update_assignment_status,
+    expire_stale_assignments,
+    upsert_draft,
+    update_draft_status,
+    list_drafts_by_status,
+    get_draft_by_id,
 )
 from .monitor import (
     load_monitor_accounts,
@@ -628,8 +635,10 @@ async def get_history():
 
 
 def run_pipeline_task(account_name: str | None, index: int, fetch_article: bool):
+    """双 Agent 工作流：话题锁定 → Writer Agent → Editor Agent → 自动发布。"""
     settings = load_settings()
     accounts = load_toutiao_accounts(settings)
+    db_path = settings.output_dir / "toutiao.db"
 
     if account_name:
         account = accounts.get(account_name)
@@ -641,13 +650,18 @@ def run_pipeline_task(account_name: str | None, index: int, fetch_article: bool)
         return
 
     name = account.name
-    update_task_status(name, "初始化", message="准备开始执行流水线")
-    
+    update_task_status(name, "初始化", message="准备开始执行双 Agent 流水线")
+
+    # 清理超时分配记录（熔断机制）
+    expired_count = expire_stale_assignments(db_path)
+    if expired_count:
+        print(f"INFO: 清理了 {expired_count} 条超时话题分配记录。", flush=True)
+
     effective_settings = get_effective_settings(settings, account)
-    # 强制在手动触发时关闭无头模式，确保用户能看到浏览器
     effective_settings.toutiao_headless = False
-    
+
     try:
+        # ── Step 1: 选题 ────────────────────────────────────────────────────
         update_task_status(name, "选题中", message="正在根据账号定位筛选热点话题")
         topics = fetch_topics(effective_settings)
         if index >= len(topics):
@@ -655,17 +669,105 @@ def run_pipeline_task(account_name: str | None, index: int, fetch_article: bool)
             return
         topic = topics[index]
 
-        update_task_status(name, "创作中", message=f"AI 正在围绕话题【{topic.title}】进行深度创作")
-        prompt = render_prompt(effective_settings.prompt_template, topic)
-        markdown = generate_markdown(effective_settings, prompt)
-        
-        update_task_status(name, "保存中", message="内容生成完毕，正在保存草稿")
-        draft = save_draft(effective_settings, topic, markdown, account_name=account.name)
+        # ── Step 2: 话题强绑定（exclusive lock）──────────────────────────────
+        update_task_status(name, "锁定话题", message=f"正在为账号【{name}】锁定话题【{topic.title}】")
+        topic_db_id = getattr(topic, 'id', None) or getattr(topic, 'topic_id', None)
+        topic_locked = False
+        if topic_db_id:
+            topic_locked = assign_topic_to_account(db_path, topic_db_id, name, expire_hours=8)
+            if not topic_locked:
+                update_task_status(name, "话题冲突", status="failed",
+                                   message=f"话题【{topic.title}】已被其他账号锁定，跳过")
+                return
+            update_assignment_status(db_path, topic_db_id, "DRAFT_READY")
 
-        update_task_status(name, "拉起浏览器", message="正在启动自动化环境，准备发布")
+        # ── Step 3: Writer Agent 生成草稿 ────────────────────────────────────
+        update_task_status(name, "Writer 创作中",
+                           message=f"写手 Agent 正在围绕【{topic.title}】进行创作（风格: {account.writer_persona[:20] + '...' if len(account.writer_persona) > 20 else account.writer_persona or '通用'}）")
+        from .articles import load_article
+        article = None
+        if fetch_article and topic.url:
+            try:
+                article = load_article(effective_settings, topic)
+            except Exception as e:
+                print(f"WARNING: 抓取原文失败（{e}），使用话题摘要继续创作。", flush=True)
+
+        prompt = render_prompt(effective_settings.prompt_template, topic, article)
+        markdown = generate_markdown(
+            effective_settings,
+            prompt,
+            writer_persona=account.writer_persona,
+            role="writer",
+        )
+
+        update_task_status(name, "保存草稿", message="Writer 完成，正在保存原始草稿")
+        draft = save_draft(effective_settings, topic, markdown, article, account_name=name)
+
+        # 记录草稿到 DB
+        draft_id = draft.metadata_path.stem  # e.g. draft-abc123-账号名
+        if topic_db_id:
+            upsert_draft(db_path, draft_id, topic_db_id, name,
+                         raw_path=str(draft.metadata_path), status="PENDING_EDIT")
+            update_assignment_status(db_path, topic_db_id, "PENDING_EDIT", draft_id=draft_id)
+
+        # ── Step 4: Editor Agent 审核+润色 ──────────────────────────────────
+        update_task_status(name, "Editor 审核中",
+                           message="审稿+润色 Agent（DeepSeek V4）正在对草稿进行审核和修改")
+
+        # 读取草稿 Markdown 内容送给 Editor
+        raw_md = draft.markdown_path.read_text(encoding="utf-8") if draft.markdown_path.exists() else markdown
+        revised_md, editor_note, verdict = edit_draft_with_agent(
+            effective_settings,
+            draft_content=raw_md,
+            topic_title=topic.title,
+            account_name=name,
+        )
+
+        if verdict.startswith("FAIL"):
+            # 熔断：Editor 判定无法修复
+            fail_reason = verdict
+            if topic_db_id:
+                update_assignment_status(db_path, topic_db_id, "EXPIRED", fail_reason=fail_reason)
+                update_draft_status(db_path, draft_id, "EXPIRED", editor_note=editor_note)
+            update_task_status(name, "话题熔断", status="failed",
+                               message=f"Editor Agent 判定无法修复: {fail_reason}")
+            return
+
+        # PASS：将 Editor 修改后的终稿写回文件
+        update_task_status(name, "保存终稿", message="Editor 通过，正在保存修改后终稿")
+        final_md_path = draft.markdown_path.parent / (draft.markdown_path.stem + "-final.md")
+        final_md_path.write_text(revised_md, encoding="utf-8")
+
+        # 更新草稿 metadata 中的正文（用 Editor 修改后版本）
+        import json as _json
+        meta = _json.loads(draft.metadata_path.read_text(encoding="utf-8"))
+        from .generator import _split_title_and_body, markdown_to_html
+        revised_title, revised_body, revised_summary, revised_tags = _split_title_and_body(
+            revised_md, topic.title
+        )
+        meta["title"] = revised_title or meta["title"]
+        meta["body_markdown"] = revised_body or meta["body_markdown"]
+        meta["body_html"] = markdown_to_html(revised_body or meta["body_markdown"])
+        meta["editor_note"] = editor_note
+        meta["editor_verdict"] = verdict
+        draft.metadata_path.write_text(_json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if topic_db_id:
+            update_assignment_status(db_path, topic_db_id, "APPROVED")
+            update_draft_status(db_path, draft_id, "APPROVED",
+                                editor_note=editor_note, final_path=str(final_md_path))
+
+        # ── Step 5: 自动发布 ─────────────────────────────────────────────────
+        update_task_status(name, "拉起浏览器", message="Editor 审核通过，正在启动自动化环境发布")
         publish_draft(effective_settings, draft.metadata_path, account)
-        
-        update_task_status(name, "发布成功", status="success", message=f"文章《{topic.title}》已成功发布到草稿箱")
+
+        if topic_db_id:
+            update_assignment_status(db_path, topic_db_id, "PUBLISHED")
+            update_draft_status(db_path, draft_id, "PUBLISHED")
+
+        update_task_status(name, "发布成功", status="success",
+                           message=f"文章《{meta.get('title', topic.title)}》已经过 Editor 审核并成功发布")
+
     except Exception as e:
         import traceback
         error_msg = str(e)
@@ -885,7 +987,116 @@ async def delete_model(model_id: str):
     return {"status": "success"}
 
 
+# ── 审稿中心 API ──────────────────────────────────────────────────────────────
+
+@app.get("/api/review/drafts")
+async def list_review_drafts(
+    status: str = "all",
+    page: int = 1,
+    page_size: int = 20,
+):
+    """列出草稿列表，支持按状态过滤。
+    
+    status 可选值: all / PENDING_EDIT / APPROVED / PUBLISHED / EXPIRED
+    """
+    settings = load_settings()
+    db_path = settings.output_dir / "toutiao.db"
+    try:
+        items, total = list_drafts_by_status(db_path, status=status, page=page, page_size=page_size)
+        return {"status": "success", "total": total, "page": page, "page_size": page_size, "items": items}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取草稿列表失败: {e}")
+
+
+@app.get("/api/review/drafts/{draft_id}")
+async def get_review_draft(draft_id: str):
+    """获取单篇草稿详情（含 Editor 审核意见和文件内容）。"""
+    settings = load_settings()
+    db_path = settings.output_dir / "toutiao.db"
+    draft = get_draft_by_id(db_path, draft_id)
+    if not draft:
+        raise HTTPException(status_code=404, detail="草稿不存在")
+
+    # 尝试读取草稿文件内容
+    result = dict(draft)
+    for path_key, content_key in [("raw_path", "raw_content"), ("final_path", "final_content")]:
+        path_str = draft.get(path_key, "")
+        if path_str:
+            from pathlib import Path as _Path
+            p = _Path(path_str)
+            if p.exists():
+                try:
+                    result[content_key] = p.read_text(encoding="utf-8")
+                except Exception:
+                    result[content_key] = None
+    return {"status": "success", "draft": result}
+
+
+@app.post("/api/review/drafts/{draft_id}/publish")
+async def manually_publish_draft(draft_id: str, background_tasks: BackgroundTasks):
+    """手动触发发布一篇 APPROVED 状态的草稿。"""
+    settings = load_settings()
+    db_path = settings.output_dir / "toutiao.db"
+    draft = get_draft_by_id(db_path, draft_id)
+    if not draft:
+        raise HTTPException(status_code=404, detail="草稿不存在")
+    if draft.get("status") not in ("APPROVED", "PENDING_EDIT"):
+        raise HTTPException(status_code=400, detail=f"只有 APPROVED/PENDING_EDIT 状态的草稿才能手动发布，当前状态: {draft.get('status')}")
+
+    # 找到对应的 metadata_path 并触发发布
+    raw_path = draft.get("raw_path", "")
+    if not raw_path:
+        raise HTTPException(status_code=400, detail="草稿文件路径为空，无法发布")
+
+    from pathlib import Path as _Path
+    metadata_path = _Path(raw_path)
+    if not metadata_path.exists():
+        raise HTTPException(status_code=404, detail=f"草稿文件不存在: {raw_path}")
+
+    account_id = draft.get("account_id", "")
+    accounts = load_toutiao_accounts(settings)
+    account = accounts.get(account_id)
+    if not account:
+        raise HTTPException(status_code=404, detail=f"账号 '{account_id}' 不存在")
+
+    def do_publish():
+        try:
+            effective_settings = get_effective_settings(settings, account)
+            effective_settings.toutiao_headless = False
+            publish_draft(effective_settings, metadata_path, account)
+            update_draft_status(db_path, draft_id, "PUBLISHED")
+            topic_id = draft.get("topic_id")
+            if topic_id:
+                update_assignment_status(db_path, topic_id, "PUBLISHED")
+            print(f"INFO: 草稿 [{draft_id}] 手动发布成功。", flush=True)
+        except Exception as e:
+            print(f"ERROR: 草稿 [{draft_id}] 手动发布失败: {e}", flush=True)
+
+    background_tasks.add_task(do_publish)
+    return {"status": "started", "message": f"草稿 [{draft_id}] 已开始手动发布"}
+
+
+# ── Agent 管理 API ───────────────────────────────────────────────────────────
+
+@app.get("/api/settings/agents")
+async def get_agents():
+    """获取 Agent 注册表（Writer / Editor 等）。"""
+    settings = load_settings()
+    mgr = SettingsManager(settings.output_dir)
+    return mgr.get_agents()
+
+
+@app.post("/api/settings/agents")
+async def save_agents(agents: List[Dict[str, Any]]):
+    """保存 Agent 配置。"""
+    settings = load_settings()
+    mgr = SettingsManager(settings.output_dir)
+    mgr.save_agents(agents)
+    return {"status": "success"}
+
+
 if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run(app, host="0.0.0.0", port=8081)
+

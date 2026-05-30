@@ -4,6 +4,10 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List
 
+# 默认 agents.json 在 backend/src/toutiao_pipeline/ 目录下
+_DEFAULT_AGENTS_FILE = Path(__file__).parent / "agents.json"
+
+
 class SettingsManager:
     def __init__(self, output_dir: Path):
         self.settings_dir = output_dir / "settings"
@@ -12,6 +16,8 @@ class SettingsManager:
         self.profile_file = self.settings_dir / "profile.json"
         self.models_file = self.settings_dir / "models.json"
         self.system_file = self.settings_dir / "system.json"
+        # agents.json 存放在 output/settings/ 下（用户可覆盖），回退到内置默认
+        self.agents_file = self.settings_dir / "agents.json"
 
     def get_profile(self) -> Dict[str, Any]:
         if not self.profile_file.exists():
@@ -121,3 +127,54 @@ class SettingsManager:
                         resolved[field] = os.getenv(env_var, "")
                 return resolved
         return None
+
+    # ── Agent 管理 ────────────────────────────────────────────────────────────
+
+    def get_agents(self) -> List[Dict[str, Any]]:
+        """获取 Agent 注册表。优先读取用户自定义（output/settings/agents.json），
+        回退到内置的 toutiao_pipeline/agents.json。"""
+        # 优先读取用户覆盖版本
+        if self.agents_file.exists():
+            try:
+                return json.loads(self.agents_file.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        # 回退到内置版本
+        if _DEFAULT_AGENTS_FILE.exists():
+            try:
+                return json.loads(_DEFAULT_AGENTS_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        # 最终兜底：内置默认值
+        return [
+            {
+                "id": "writer",
+                "name": "写手 Agent",
+                "role": "writer",
+                "model_id": "default-minimax",
+                "enabled": True,
+                "description": "负责根据话题和账号专属风格生成原始图文草稿",
+            },
+            {
+                "id": "editor",
+                "name": "审稿+润色 Agent",
+                "role": "editor",
+                "model_id": "deepseek-v4",
+                "enabled": True,
+                "description": "负责审核草稿质量，直接输出修改后终稿。PASS 自动发布，FAIL 标记 EXPIRED",
+            },
+        ]
+
+    def save_agents(self, agents: List[Dict[str, Any]]) -> None:
+        """保存用户自定义 Agent 配置到 output/settings/agents.json。"""
+        self.agents_file.write_text(
+            json.dumps(agents, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    def get_agent_by_role(self, role: str) -> Dict[str, Any] | None:
+        """根据 role 获取对应 Agent 配置（如 'writer' / 'editor'）。"""
+        for agent in self.get_agents():
+            if agent.get("role") == role and agent.get("enabled", True):
+                return agent
+        return None
+

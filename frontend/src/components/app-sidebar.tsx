@@ -3,6 +3,7 @@
 import * as React from "react"
 import {
   DatabaseIcon,
+  FileCheckIcon,
   FlameIcon,
   LayoutDashboardIcon,
   MessageSquareIcon,
@@ -55,6 +56,11 @@ const data = {
       title: "写手",
       url: "/create/writers",
       icon: <PenToolIcon />,
+    },
+    {
+      title: "审稿中心",
+      url: "/review",
+      icon: <FileCheckIcon />,
     },
     {
       title: "风控治理",

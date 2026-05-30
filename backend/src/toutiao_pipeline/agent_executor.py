@@ -35,18 +35,53 @@ class AgentExecutor:
             self.base_url = default_model.get("baseUrl", self.base_url)
             self.model = default_model.get("name", self.model)
 
+    def _resolve_model_for_role(self, role: str) -> tuple[str, str, str]:
+        """根据 Agent role 从 agents.json → models.json 解析出 (api_key, base_url, model_name)。
+        找不到时回退到实例默认值。"""
+        agent = self.settings_mgr.get_agent_by_role(role)
+        if not agent:
+            logger.warning("Agent role '%s' not found in agents.json, using default model.", role)
+            return self.api_key, self.base_url, self.model
+        
+        model_id = agent.get("model_id", "")
+        if not model_id:
+            return self.api_key, self.base_url, self.model
+        
+        model_cfg = self.settings_mgr.get_model_by_id(model_id)
+        if not model_cfg:
+            logger.warning(
+                "Model '%s' for agent role '%s' not found in models.json, using default.",
+                model_id, role
+            )
+            return self.api_key, self.base_url, self.model
+        
+        return (
+            model_cfg.get("apiKey", self.api_key),
+            model_cfg.get("baseUrl", self.base_url),
+            model_cfg.get("name", self.model),
+        )
+
     def chat(
         self,
         messages: List[Dict[str, str]],
         system_prompt: str,
         skills: List[str],
         model_override: str | None = None,
+        role: str | None = None,
     ) -> str:
+        """发送对话请求。
+        
+        优先级：role（Agent角色路由）> model_override（直接指定模型ID）> 实例默认模型
+        """
         api_key = self.api_key
         base_url = self.base_url
         target_model = self.model
 
-        if model_override:
+        # 优先按 Agent role 解析模型（writer → MiniMax, editor → DeepSeek V4 等）
+        if role:
+            api_key, base_url, target_model = self._resolve_model_for_role(role)
+            logger.info("Agent role '%s' resolved to model '%s'", role, target_model)
+        elif model_override:
             persisted_model = self.settings_mgr.get_model_by_id(model_override)
             if persisted_model:
                 api_key = persisted_model.get("apiKey", api_key)

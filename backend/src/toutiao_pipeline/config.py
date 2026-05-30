@@ -60,6 +60,7 @@ class ToutiaoAccount:
     publish_url: str
     mode: str
     enabled: bool = True
+    writer_persona: str = ""  # 帐号専属写作风格，注入到写手 Agent 的 system_prompt
     config_override: dict[str, Any] = field(default_factory=dict)
 
 
@@ -173,6 +174,7 @@ def load_toutiao_accounts(settings: Settings) -> dict[str, ToutiaoAccount]:
                 ).strip(),
                 mode=str(item.get("mode", settings.toutiao_mode)).strip().lower(),
                 enabled=bool(item.get("enabled", True)),
+                writer_persona=str(item.get("config_override", {}).get("writer_persona", "")).strip(),
                 config_override=dict(item.get("config_override", {})),
             )
         if accounts:

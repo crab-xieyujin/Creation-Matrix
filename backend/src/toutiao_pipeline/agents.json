@@ -1,0 +1,18 @@
+[
+  {
+    "id": "writer",
+    "name": "写手 Agent",
+    "role": "writer",
+    "model_id": "default-minimax",
+    "enabled": true,
+    "description": "负责根据话题和账号专属风格生成原始图文草稿（标题 + 正文 + 标签）"
+  },
+  {
+    "id": "editor",
+    "name": "审稿+润色 Agent",
+    "role": "editor",
+    "model_id": "deepseek-v4",
+    "enabled": true,
+    "description": "负责审核草稿质量，直接输出修改后终稿。PASS 则自动发布，FAIL 则标记为 EXPIRED"
+  }
+]

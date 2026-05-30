@@ -38,7 +38,7 @@ def init_db(db_path: Path) -> None:
         )
     """)
     
-    # 2. 消费记录映射表
+    # 2. 消费记录映射表（向后兼容，保留旧逻辑）
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS topic_consumption (
             topic_id INTEGER,
@@ -47,9 +47,40 @@ def init_db(db_path: Path) -> None:
             PRIMARY KEY (topic_id, account_id)
         )
     """)
+
+    # 3. 话题-账号强绑定表（状态机核心）
+    # topic_id 为 PRIMARY KEY，确保一个话题全局只能被一个账号锁定
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS topic_assignment (
+            topic_id    INTEGER PRIMARY KEY,
+            account_id  TEXT NOT NULL,
+            status      TEXT NOT NULL DEFAULT 'ASSIGNED',
+            assigned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            expire_at   TIMESTAMP,
+            draft_id    TEXT,
+            fail_reason TEXT
+        )
+    """)
+
+    # 4. 草稿状态管理表
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS drafts (
+            id          TEXT PRIMARY KEY,
+            topic_id    INTEGER,
+            account_id  TEXT,
+            status      TEXT NOT NULL DEFAULT 'PENDING_EDIT',
+            raw_path    TEXT,
+            final_path  TEXT,
+            editor_note TEXT,
+            created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
     
     # 索引优化
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_topics_created_at_priority ON topics (created_at, priority)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_topic_assignment_status ON topic_assignment (status)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_drafts_status ON drafts (status, updated_at)")
     
     conn.commit()
     conn.close()
@@ -486,3 +517,242 @@ def delete_topic_from_pool(db_path: Path, topic_id: int) -> bool:
         conn.close()
     return success
 
+
+# ── 话题-账号强绑定（新工作流） ──────────────────────────────────────────────
+
+def assign_topic_to_account(
+    db_path: Path,
+    topic_id: int,
+    account_id: str,
+    expire_hours: int = 8,
+) -> bool:
+    """将话题强绑定到账号（exclusive lock）。
+    
+    topic_id 为全局唯一主键，同一话题无法被第二个账号认领。
+    成功返回 True；已被其他账号认领则返回 False。
+    同时在 topic_consumption 写一条记录，保持向后兼容。
+    """
+    init_db(db_path)
+    conn = get_db_connection(db_path)
+    cursor = conn.cursor()
+    try:
+        from datetime import timedelta
+        expire_at = (datetime.utcnow() + timedelta(hours=expire_hours)).strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute(
+            """
+            INSERT OR IGNORE INTO topic_assignment (topic_id, account_id, status, expire_at)
+            VALUES (?, ?, 'ASSIGNED', ?)
+            """,
+            (topic_id, account_id, expire_at),
+        )
+        if cursor.rowcount == 0:
+            # 已被其他账号认领
+            return False
+        # 同步写 topic_consumption（向后兼容）
+        cursor.execute(
+            """
+            INSERT OR IGNORE INTO topic_consumption (topic_id, account_id)
+            VALUES (?, ?)
+            """,
+            (topic_id, account_id),
+        )
+        conn.commit()
+        return True
+    except Exception as e:
+        print(f"话题绑定账号 [{topic_id}] -> [{account_id}] 异常: {e}")
+        return False
+    finally:
+        conn.close()
+
+
+def update_assignment_status(
+    db_path: Path,
+    topic_id: int,
+    status: str,
+    draft_id: str | None = None,
+    fail_reason: str | None = None,
+) -> None:
+    """更新话题分配状态机。
+    
+    status 合法值：ASSIGNED / DRAFT_READY / PENDING_EDIT / APPROVED / PUBLISHED / EXPIRED
+    """
+    init_db(db_path)
+    conn = get_db_connection(db_path)
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            UPDATE topic_assignment
+            SET status = ?,
+                draft_id = COALESCE(?, draft_id),
+                fail_reason = COALESCE(?, fail_reason)
+            WHERE topic_id = ?
+            """,
+            (status, draft_id, fail_reason, topic_id),
+        )
+        conn.commit()
+    except Exception as e:
+        print(f"更新话题分配状态 [{topic_id}] -> [{status}] 异常: {e}")
+    finally:
+        conn.close()
+
+
+def expire_stale_assignments(db_path: Path) -> int:
+    """将超过 expire_at 且仍处于活跃状态的分配记录标记为 EXPIRED。
+    
+    返回被标记的条数。建议在每次轮询前调用。
+    """
+    init_db(db_path)
+    conn = get_db_connection(db_path)
+    cursor = conn.cursor()
+    try:
+        now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute(
+            """
+            UPDATE topic_assignment
+            SET status = 'EXPIRED', fail_reason = '话题时效窗口已超时，自动熔断'
+            WHERE expire_at IS NOT NULL
+              AND expire_at < ?
+              AND status NOT IN ('PUBLISHED', 'EXPIRED')
+            """,
+            (now,),
+        )
+        affected = cursor.rowcount
+        conn.commit()
+        return affected
+    except Exception as e:
+        print(f"清理过期分配记录异常: {e}")
+        return 0
+    finally:
+        conn.close()
+
+
+# ── 草稿状态管理 ─────────────────────────────────────────────────────────────
+
+def upsert_draft(
+    db_path: Path,
+    draft_id: str,
+    topic_id: int,
+    account_id: str,
+    raw_path: str = "",
+    status: str = "PENDING_EDIT",
+) -> None:
+    """插入或更新草稿记录（Writer Agent 完成后调用）。"""
+    init_db(db_path)
+    conn = get_db_connection(db_path)
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            INSERT INTO drafts (id, topic_id, account_id, status, raw_path)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                status   = excluded.status,
+                raw_path = COALESCE(excluded.raw_path, raw_path),
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (draft_id, topic_id, account_id, status, raw_path),
+        )
+        conn.commit()
+    except Exception as e:
+        print(f"插入/更新草稿 [{draft_id}] 异常: {e}")
+    finally:
+        conn.close()
+
+
+def update_draft_status(
+    db_path: Path,
+    draft_id: str,
+    status: str,
+    editor_note: str | None = None,
+    final_path: str | None = None,
+) -> None:
+    """更新草稿状态（Editor Agent 审核后调用）。"""
+    init_db(db_path)
+    conn = get_db_connection(db_path)
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            UPDATE drafts
+            SET status      = ?,
+                editor_note = COALESCE(?, editor_note),
+                final_path  = COALESCE(?, final_path),
+                updated_at  = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (status, editor_note, final_path, draft_id),
+        )
+        conn.commit()
+    except Exception as e:
+        print(f"更新草稿状态 [{draft_id}] -> [{status}] 异常: {e}")
+    finally:
+        conn.close()
+
+
+def list_drafts_by_status(
+    db_path: Path,
+    status: str = "all",
+    page: int = 1,
+    page_size: int = 20,
+) -> tuple[list[dict[str, Any]], int]:
+    """分页查询草稿列表，支持按状态过滤。"""
+    init_db(db_path)
+    conn = get_db_connection(db_path)
+    cursor = conn.cursor()
+
+    conditions = []
+    params: list[Any] = []
+    if status and status != "all":
+        conditions.append("d.status = ?")
+        params.append(status)
+
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+    try:
+        cursor.execute(f"SELECT COUNT(*) FROM drafts d {where}", params)
+        total = cursor.fetchone()[0]
+
+        offset = (page - 1) * page_size
+        cursor.execute(
+            f"""
+            SELECT d.*, t.title as topic_title
+            FROM drafts d
+            LEFT JOIN topics t ON d.topic_id = t.id
+            {where}
+            ORDER BY d.updated_at DESC
+            LIMIT ? OFFSET ?
+            """,
+            params + [page_size, offset],
+        )
+        rows = [dict(r) for r in cursor.fetchall()]
+        return rows, total
+    except Exception as e:
+        print(f"查询草稿列表异常: {e}")
+        return [], 0
+    finally:
+        conn.close()
+
+
+def get_draft_by_id(db_path: Path, draft_id: str) -> dict[str, Any] | None:
+    """根据 ID 获取单篇草稿详情。"""
+    init_db(db_path)
+    conn = get_db_connection(db_path)
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT d.*, t.title as topic_title
+            FROM drafts d
+            LEFT JOIN topics t ON d.topic_id = t.id
+            WHERE d.id = ?
+            """,
+            (draft_id,),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+    except Exception as e:
+        print(f"查询草稿 [{draft_id}] 异常: {e}")
+        return None
+    finally:
+        conn.close()

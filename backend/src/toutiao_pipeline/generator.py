@@ -46,11 +46,33 @@ def _extract_text(response_json: dict) -> str:
                 text = content.get("text", "").strip()
                 if text:
                     return text
-def generate_markdown(settings: Settings, prompt: str) -> str:
+def generate_markdown(
+    settings: Settings,
+    prompt: str,
+    writer_persona: str = "",
+    role: str = "writer",
+) -> str:
+    """调用 Writer Agent 生成文章 Markdown。
+    
+    Args:
+        prompt: 包含话题信息的完整创作指令。
+        writer_persona: 账号专属写作风格描述，注入到 system_prompt 中。
+        role: Agent 角色，默认 'writer'。
+    """
     from .agent_executor import AgentExecutor
     from .settings_manager import SettingsManager
     
-    # 1. 建立需要尝试的模型列表（优先使用系统默认模型）
+    # 构建 Writer Agent 的 system_prompt（基础角色 + 账号个性风格）
+    base_system_prompt = (
+        "你是一位专业的新媒体内容创作者，擅长将热点话题转化为高质量的图文文章。"
+        "你创作的文章必须原创、真实、有深度，同时符合平台规范。"
+    )
+    if writer_persona:
+        system_prompt = f"{base_system_prompt}\n\n【账号专属风格要求】\n{writer_persona}"
+    else:
+        system_prompt = base_system_prompt
+    
+    # 1. 建立需要尝试的模型列表（优先使用 writer role 对应的模型）
     models_to_try = [("default-minimax", None)]
     
     # 自动获取其他处于启用 (active) 状态的模型作为活跃备份通道
@@ -64,7 +86,7 @@ def generate_markdown(settings: Settings, prompt: str) -> str:
     except Exception as e:
         print(f"DEBUG: Failed to load active backup models: {e}", flush=True)
 
-    # 2. 依次轮询尝试调用，若某个大模型因欠费、Token不足或网络限制报错，将自动且无缝地切换到下一个活跃备份通道！
+    # 2. 依次轮询尝试调用
     for m_id, m_config in models_to_try:
         try:
             model_name = m_config.get("name") if m_config else "系统默认模型"
@@ -72,7 +94,7 @@ def generate_markdown(settings: Settings, prompt: str) -> str:
             
             executor = AgentExecutor(settings)
             
-            # 如果是备份通道，我们将解析出的安全凭证和参数动态注入覆盖到 executor 中
+            # 如果是备份通道，动态注入凭证
             if m_config and m_id != "default-minimax":
                 resolved = mgr.get_model_by_id(m_id)
                 if resolved:
@@ -80,10 +102,13 @@ def generate_markdown(settings: Settings, prompt: str) -> str:
                     executor.base_url = resolved.get("baseUrl", executor.base_url)
                     executor.model = resolved.get("name", executor.model)
                     
+            # 第一次调用时优先走 role 路由（自动选 writer 绑定的模型）
+            use_role = role if m_id == "default-minimax" else None
             response = executor.chat(
                 messages=[{"role": "user", "content": prompt}],
-                system_prompt="",
-                skills=[]
+                system_prompt=system_prompt,
+                skills=[],
+                role=use_role,
             )
             if response:
                 # 增加 AI 输出安全校验（过滤拒答和内容矛盾）
@@ -776,3 +801,120 @@ def _slugify(value: str) -> str:
         return compacted[:48]
     digest = hashlib.md5(value.encode("utf-8")).hexdigest()[:10]
     return f"draft-{digest}"
+
+
+def edit_draft_with_agent(
+    settings: Settings,
+    draft_content: str,
+    topic_title: str,
+    account_name: str,
+) -> tuple[str, str, str]:
+    """调用 Editor Agent（DeepSeek V4）对草稿进行审核+润色+直接修改。
+
+    Returns:
+        (revised_content, editor_note, verdict)
+        - revised_content: Editor 修改后的完整终稿 Markdown
+        - editor_note: 审核意见摘要（100字以内）
+        - verdict: 'PASS' 或 'FAIL: {原因}'
+    """
+    from .agent_executor import AgentExecutor
+
+    # 加载 Editor Prompt 模板
+    editor_prompt_path = Path(__file__).parent.parent.parent.parent / "prompts" / "editor_prompt.txt"
+    # 尝试多个路径，兼容不同工作目录
+    fallback_paths = [
+        editor_prompt_path,
+        Path("prompts/editor_prompt.txt").resolve(),
+        settings.output_dir.parent / "prompts" / "editor_prompt.txt",
+    ]
+    editor_prompt_template = ""
+    for p in fallback_paths:
+        if p.exists():
+            editor_prompt_template = p.read_text(encoding="utf-8")
+            break
+
+    if not editor_prompt_template:
+        # 内置兜底 Prompt
+        editor_prompt_template = (
+            "请审核以下文章草稿，直接输出修改后的完整终稿。\n"
+            "话题：{{topic_title}}\n账号：{{account_name}}\n\n{{draft_content}}\n\n"
+            "最后一行必须是：VERDICT: PASS 或 VERDICT: FAIL: {原因}"
+        )
+
+    user_prompt = (
+        editor_prompt_template
+        .replace("{{topic_title}}", topic_title)
+        .replace("{{account_name}}", account_name)
+        .replace("{{draft_content}}", draft_content)
+    )
+
+    executor = AgentExecutor(settings)
+    try:
+        print(f"DEBUG: Editor Agent 开始审核话题【{topic_title}】的草稿...", flush=True)
+        raw_response = executor.chat(
+            messages=[{"role": "user", "content": user_prompt}],
+            system_prompt="",
+            skills=[],
+            role="editor",
+        )
+    except Exception as e:
+        print(f"ERROR: Editor Agent 调用失败: {e}", flush=True)
+        return draft_content, f"Editor Agent 调用失败: {e}", "FAIL: Editor Agent 调用异常"
+
+    # 解析 VERDICT（最后一行）
+    lines = raw_response.strip().splitlines()
+    verdict_line = ""
+    editor_note = ""
+    revised_content = raw_response
+
+    # 从后往前找 VERDICT 行
+    verdict_idx = -1
+    for i in range(len(lines) - 1, max(len(lines) - 6, -1), -1):
+        stripped = lines[i].strip()
+        if stripped.upper().startswith("VERDICT:"):
+            verdict_line = stripped
+            verdict_idx = i
+            break
+
+    if verdict_idx >= 0:
+        # VERDICT 前一行是 editor_note（审核意见摘要），再往前是正文
+        # 找到正文和注释的分隔：通常是 VERDICT 之前的 1-2 行是摘要
+        if verdict_idx >= 1:
+            # 尝试找"审核意见"分隔行
+            note_candidate = lines[verdict_idx - 1].strip()
+            if note_candidate and not note_candidate.startswith("VERDICT"):
+                editor_note = note_candidate[:200]
+                # 正文是 verdict_idx - 1 之前的内容（去掉审核意见行）
+                revised_content = "\n".join(lines[:verdict_idx - 1]).strip()
+            else:
+                revised_content = "\n".join(lines[:verdict_idx]).strip()
+        else:
+            revised_content = ""
+    else:
+        # 没找到 VERDICT，默认 PASS（兜底）
+        verdict_line = "VERDICT: PASS"
+        print("WARNING: Editor Agent 未返回 VERDICT 行，默认 PASS。", flush=True)
+
+    # 解析 verdict 结论
+    verdict_upper = verdict_line.upper()
+    if "VERDICT: PASS" in verdict_upper:
+        verdict = "PASS"
+    elif "VERDICT: FAIL" in verdict_upper:
+        # 提取 FAIL 原因
+        colon_idx = verdict_line.upper().find("FAIL:")
+        reason = verdict_line[colon_idx + 5:].strip() if colon_idx >= 0 else "未知原因"
+        verdict = f"FAIL: {reason}"
+    else:
+        verdict = "PASS"  # 兜底
+
+    # 如果 revised_content 为空（Editor 只给了 VERDICT 没给正文），回退到原草稿
+    if not revised_content or len(revised_content.strip()) < 50:
+        print("WARNING: Editor Agent 未返回有效修改内容，回退到原草稿。", flush=True)
+        revised_content = draft_content
+
+    print(
+        f"DEBUG: Editor Agent 完成审核 — 话题:【{topic_title}】VERDICT: {verdict}",
+        flush=True,
+    )
+    return revised_content, editor_note, verdict
+

@@ -276,7 +276,7 @@ type TaskStatus = {
 
 type LoopStatus = {
   running: boolean;
-  phase: "idle" | "publishing" | "waiting" | "stopped";
+  phase: "idle" | "publishing" | "waiting" | "stopped" | "stopping";
   round: number;
   round_started_at?: string;
   next_round_at?: string;
@@ -424,7 +424,7 @@ export default function Dashboard() {
 
   const handleStartLoop = async () => {
     try {
-      await axios.post(`${API_BASE}/api/run-loop`, null, { params: { interval: 1.0 } });
+      await axios.post(`${API_BASE}/api/scheduler/start_loop`, null, { params: { interval: 1.0 } });
       toast.success("轮询已启动，将依次执行所有账号，间隔 1 小时");
       setTimeout(() => void fetchLoopStatus(), 1000);
     } catch (err: any) {
@@ -435,7 +435,11 @@ export default function Dashboard() {
   const handleStopLoop = async () => {
     try {
       await axios.post(`${API_BASE}/api/run-loop/stop`);
-      toast.info("停止信号已发送，当前账号执行完毕后停止");
+      if (loopStatus.phase === "stopping") {
+        toast.success("已强制清理轮询状态");
+      } else {
+        toast.info("停止信号已发送，当前账号执行完毕后停止");
+      }
       setTimeout(() => void fetchLoopStatus(), 1000);
     } catch (err: any) {
       toast.error(err.response?.data?.detail || "停止失败");
@@ -608,7 +612,7 @@ export default function Dashboard() {
                         className="h-8 border-rose-200 bg-rose-50 text-xs text-rose-600 hover:bg-rose-600 hover:text-white hover:border-rose-600 transition-all"
                       >
                         <span className="mr-1.5 h-2 w-2 rounded-sm bg-rose-500 inline-block" />
-                        停止轮询
+                        {loopStatus.phase === "stopping" ? "强制清理状态" : "停止轮询"}
                       </Button>
                     </div>
                   ) : (

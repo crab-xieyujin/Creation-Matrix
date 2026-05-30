@@ -119,22 +119,34 @@ def cmd_generate(args: argparse.Namespace, settings: Settings | None = None, top
             settings = get_effective_settings(settings, account)
     elif getattr(args, "account", None):
         account_name = str(args.account)
-    
-    if topic is None:
-        topic = _resolve_topic(args, settings=settings)
-    
+
     article = None
-    if args.article_file:
+
+    if getattr(args, "article_file", None):
+        # ── 有 --article-file ────────────────────────────────────────────
+        # 话题强制从 article.json 里的 topic 字段读取，--index 完全忽略。
+        # 这保证"抓哪篇原文就围绕哪个话题写"，手动/自动两条路径统一。
         article = load_article(Path(args.article_file).resolve())
+        if topic is None:
+            raw = article.topic_raw  # 由 fetch_article 写入，始终存在
+            topic = Topic(
+                title=raw.get("title") or article.title,
+                hot=str(raw.get("hot", "")),
+                url=raw.get("url") or article.url,
+                cover=raw.get("cover", ""),
+                source=raw.get("source", "manual"),
+                raw=raw,
+            )
+            print(f"[generate] 话题已从原文绑定信息读取：《{topic.title}》")
     else:
-        # 仅按 topic URL/title 精确匹配对应已抓取的文章目录，不加载不相关的旧缓存
-        # 之前的 sorted(glob)[-1] 会按字母序取最后一个 article.json，导致所有账号
-        # 都错误地复用同一篇缓存文章（如杨梅事件），现已修复。
+        # ── 没有 --article-file ──────────────────────────────────────────
+        # 从 topics.json 按 index 取话题，再按 topic.title 精确匹配原文目录。
+        if topic is None:
+            topic = _resolve_topic(args, settings=settings)
+
         if topic is not None:
             try:
                 from .articles import _article_dir
-                article_dir = settings.output_dir / "articles"
-                # 先按 topic.title 匹配对应目录下的 article.json
                 matched_path = _article_dir(settings.output_dir, topic.title) / "article.json"
                 if matched_path.exists():
                     article = load_article(matched_path)

@@ -733,7 +733,7 @@ def _upload_images_and_get_internal_urls(page, image_paths, image_urls):
             }
             const blob = new Blob([bytes], { type: mime });
             const form = new FormData();
-            form.append("upfile", blob, filename);
+            form.append("image", blob, filename);
             const resp = await fetch(uploadUrl, {
                 method: "POST",
                 body: form,
@@ -826,6 +826,7 @@ def _trigger_editor_image_upload(page, path: Path) -> bool:
             with page.expect_file_chooser(timeout=3_000) as chooser_info:
                 trigger.click(force=True)
             chooser_info.value.set_files(str(path))
+            page.wait_for_timeout(3000)
             print(f"已通过点击触发原生上传: {path.name}", flush=True)
             return True
         except Exception:
@@ -836,6 +837,7 @@ def _trigger_editor_image_upload(page, path: Path) -> bool:
                     with page.expect_file_chooser(timeout=3_000) as modal_chooser:
                         local_upload.click(force=True)
                     modal_chooser.value.set_files(str(path))
+                    page.wait_for_timeout(3000)
                     print(f"已通过弹窗'本地上传'按钮触发上传: {path.name}", flush=True)
                     return True
                 except Exception:
@@ -892,7 +894,9 @@ def _set_first_file_input(page, path: Path) -> bool:
 def _get_editor_image_sources(page) -> list[str]:
     try:
         return page.evaluate("""() => {
-            const imgs = Array.from(document.querySelectorAll('.ProseMirror img'));
+            const editor = document.querySelector('.ProseMirror') || document.querySelector('[contenteditable="true"]');
+            if (!editor) return [];
+            const imgs = Array.from(editor.querySelectorAll('img'));
             return imgs.map(img => img.currentSrc || img.src).filter(Boolean);
         }""")
     except Exception:
@@ -900,18 +904,21 @@ def _get_editor_image_sources(page) -> list[str]:
 
 
 def _wait_for_new_editor_image_src(page, before_srcs: set[str]) -> str | None:
-    for _ in range(12):
-        page.wait_for_timeout(500)
+    for i in range(20):
+        page.wait_for_timeout(1000)
         current_srcs = _get_editor_image_sources(page)
-        for src in reversed(current_srcs):
-            if src and src not in before_srcs and _looks_like_platform_image_src(src):
+        new_srcs = [src for src in reversed(current_srcs) if src and src not in before_srcs]
+        for src in new_srcs:
+            if _looks_like_platform_image_src(src):
                 return src
+        if new_srcs and i % 3 == 0:
+            print(f"    [DEBUG] 发现新图片但未被识别为平台链接: {new_srcs}", flush=True)
     return None
 
 
 def _looks_like_platform_image_src(src: str) -> bool:
     src = src.lower()
-    return any(marker in src for marker in ("byteimg.com", "toutiaoimg.com", "pstatp.com"))
+    return any(marker in src for marker in ("byteimg.com", "toutiaoimg.com", "pstatp.com", "toutiao.com"))
 
 
 def _upload_images(page, image_paths: list[Path]) -> None:
@@ -1469,6 +1476,8 @@ def _validate_publish_text(title: str, body_markdown: str) -> None:
     for field_name, value in (("title", title), ("body", body_markdown)):
         compact = "".join(ch for ch in value if not ch.isspace())
         if len(compact) < 20:
+            if field_name == "body":
+                raise RuntimeError("Refusing to publish because the draft body is suspiciously short (less than 20 chars).")
             continue
         question_marks = compact.count("?")
         cjk_chars = sum(1 for ch in compact if "\u4e00" <= ch <= "\u9fff")
@@ -1520,7 +1529,7 @@ def _build_publish_body_html(body_html: str, image_urls: list[Any] | None) -> st
             new_paragraphs.append(p)
             if i > 0 and i % img_interval == 0 and img_ptr < len(remaining_urls):
                 url = remaining_urls[img_ptr]
-                new_paragraphs.append(f'<p align="center"><img src="{url}" referrerpolicy="no-referrer" /></p>')
+                new_paragraphs.append(f'<p align="center"><img src="{url}" referrerpolicy="no-referrer" />')
                 img_ptr += 1
         
         final_html = "</p>".join(new_paragraphs)

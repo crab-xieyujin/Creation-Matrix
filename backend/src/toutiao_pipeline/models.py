@@ -51,3 +51,4 @@ class Article:
     image_paths: list[Path]
     markdown_path: Path
     metadata_path: Path
+    topic_raw: dict = field(default_factory=dict)  # 绑定的话题元数据，抓原文时写入，生成时读取

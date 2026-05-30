@@ -3,7 +3,7 @@
 """
 from pathlib import Path
 
-PUB_PATH = Path(r"D:\item\toutiao\backend\src\toutiao_pipeline\publisher.py")
+PUB_PATH = Path(r"d:\item\Creation-Matrix\backend\src\toutiao_pipeline\publisher.py")
 
 NEW_FUNC = r'''def _upload_images_and_get_internal_urls(page, image_paths, image_urls):
     """

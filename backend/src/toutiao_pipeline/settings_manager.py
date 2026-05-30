@@ -39,10 +39,10 @@ class SettingsManager:
             except Exception:
                 models = []
         
-        # 1. 查找或初始化 default-openai，并强制从 .env 动态覆盖敏感字段，杜绝核心秘钥泄露风险
+        # 1. 查找或初始化 default-minimax，并强制从 .env 动态覆盖敏感字段，杜绝核心秘钥泄露风险
         default_found = False
         for m in models:
-            if m.get("id") == "default-openai":
+            if m.get("id") == "default-minimax":
                 m["name"] = os.getenv("MINIMAX_MODEL", os.getenv("OPENAI_MODEL", m.get("name")))
                 m["apiKey"] = os.getenv("MINIMAX_API_KEY", os.getenv("OPENAI_API_KEY", m.get("apiKey")))
                 m["baseUrl"] = os.getenv("MINIMAX_BASE_URL", os.getenv("OPENAI_BASE_URL", m.get("baseUrl")))
@@ -51,7 +51,7 @@ class SettingsManager:
                 
         if not default_found:
             default_model = {
-                "id": "default-openai",
+                "id": "default-minimax",
                 "name": os.getenv("MINIMAX_MODEL", os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")),
                 "provider": "MiniMax",
                 "apiKey": os.getenv("MINIMAX_API_KEY", os.getenv("OPENAI_API_KEY", "")),
@@ -63,6 +63,28 @@ class SettingsManager:
             }
             models.insert(0, default_model)
             
+        # 2. 查找或初始化 doubao-seedream 图片生成模型
+        seedream_found = False
+        for m in models:
+            if m.get("id") == "doubao-seedream":
+                m["apiKey"] = os.getenv("ARK_API_KEY", m.get("apiKey"))
+                seedream_found = True
+                break
+                
+        if not seedream_found:
+            seedream_model = {
+                "id": "doubao-seedream",
+                "name": "doubao-seedream-5-0-260128",
+                "provider": "Volcengine",
+                "apiKey": os.getenv("ARK_API_KEY", ""),
+                "baseUrl": "https://ark.cn-beijing.volces.com/api/v3",
+                "status": "active",
+                "type": "Image",
+                "capabilities": ["图像生成", "高清画质"],
+                "description": "火山引擎豆包 Seedream 文生图模型（动态注入防泄露）"
+            }
+            models.append(seedream_model)
+            
         return models
 
     def save_models(self, models: List[Dict[str, Any]]) -> None:
@@ -71,7 +93,7 @@ class SettingsManager:
         to_save = copy.deepcopy(models)
         for m in to_save:
             m_id = m.get("id")
-            if m_id == "default-openai":
+            if m_id == "default-minimax":
                 m["apiKey"] = "env:MINIMAX_API_KEY"
                 m["baseUrl"] = "env:MINIMAX_BASE_URL"
             elif m_id == "custom-doubao":
@@ -80,6 +102,8 @@ class SettingsManager:
             elif m_id == "zhipu-glm-5":
                 m["apiKey"] = "env:ZHIPU_API_KEY"
                 m["baseUrl"] = "env:ZHIPU_BASE_URL"
+            elif m_id == "doubao-seedream":
+                m["apiKey"] = "env:ARK_API_KEY"
         self.models_file.write_text(json.dumps(to_save, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def get_model_by_id(self, model_id: str) -> Dict[str, Any] | None:

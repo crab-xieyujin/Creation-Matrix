@@ -51,7 +51,7 @@ def generate_markdown(settings: Settings, prompt: str) -> str:
     from .settings_manager import SettingsManager
     
     # 1. 建立需要尝试的模型列表（优先使用系统默认模型）
-    models_to_try = [("default-openai", None)]
+    models_to_try = [("default-minimax", None)]
     
     # 自动获取其他处于启用 (active) 状态的模型作为活跃备份通道
     try:
@@ -59,7 +59,7 @@ def generate_markdown(settings: Settings, prompt: str) -> str:
         active_models = mgr.get_models()
         for m in active_models:
             m_id = m.get("id")
-            if m_id != "default-openai" and m.get("status") == "active" and m.get("type", "LLM") == "LLM":
+            if m_id != "default-minimax" and m.get("status") == "active" and m.get("type", "LLM") == "LLM":
                 models_to_try.append((m_id, m))
     except Exception as e:
         print(f"DEBUG: Failed to load active backup models: {e}", flush=True)
@@ -73,7 +73,7 @@ def generate_markdown(settings: Settings, prompt: str) -> str:
             executor = AgentExecutor(settings)
             
             # 如果是备份通道，我们将解析出的安全凭证和参数动态注入覆盖到 executor 中
-            if m_config and m_id != "default-openai":
+            if m_config and m_id != "default-minimax":
                 resolved = mgr.get_model_by_id(m_id)
                 if resolved:
                     executor.api_key = resolved.get("apiKey", executor.api_key)
@@ -88,11 +88,22 @@ def generate_markdown(settings: Settings, prompt: str) -> str:
             if response:
                 # 增加 AI 输出安全校验（过滤拒答和内容矛盾）
                 refusal_keywords = [
-                    "这道题我不能接", "我注意到任务中存在", "明显的内容矛盾", 
+                    # 通用拒答话术
+                    "这道题我不能接", "我注意到任务中存在", "明显的内容矛盾",
                     "作为AI", "作为人工智能", "抱歉", "无法为您完成",
                     "素材缺失警告", "问题说明", "对不起", "无法完成此次任务",
                     "缺乏素材", "没有提供足够", "无法完成该任务",
-                    "素材信息不足", "不足以完成分析"
+                    "素材信息不足", "不足以完成分析",
+                    # 模型实际输出的拒答/错误措辞（根据历史失败案例补充）
+                    "素材内容未提供", "无法完成输出",
+                    "素材原文为空", "素材原文区域为空白",
+                    "信息不足无法输出", "信息不足，无法",
+                    "未包含任何具体", "当前无可用素材",
+                    "根据核心原则，原文是分析的基础",
+                    "依据核心原则第一条",
+                    "没有实质素材", "无法提炼核心",
+                    "紧急情况说明",
+                    "无法生成",
                 ]
                 for keyword in refusal_keywords:
                     if keyword in response:
@@ -181,10 +192,13 @@ def _build_fallback_markdown(prompt: str) -> str:
 
 
 def _extract_prompt_field(prompt: str, label: str) -> str:
-    marker = f"- {label}:"
+    import re
+    # 匹配可能有的 ** 和全角/半角冒号
+    pattern = re.compile(rf"-\s*\**{label}\**[:：]\s*(.*)")
     for line in prompt.splitlines():
-        if line.startswith(marker):
-            return line.split(":", 1)[1].strip()
+        match = pattern.search(line)
+        if match:
+            return match.group(1).strip()
     return ""
 
 
@@ -216,9 +230,9 @@ def _split_title_and_body(markdown: str, fallback_title: str) -> tuple[str, str,
         markdown = markdown[pre_match.start():]
     
     # 2. 用正则定位四大结构块 (兼容 Markdown 加粗、中英文冒号缺失、中英文标签、常见拼写错误)
-    title_match = re.search(r"\*?\*?(?:TITLE|TITTLE|标题)\*?\*?[:：]?\s*(.*?)(?:\n|$|\*?\*?(?:SUMMARY|SUMMERY|摘要)\*?\*?[:：]?)", markdown, re.S | re.I)
-    summary_match = re.search(r"\*?\*?(?:SUMMARY|SUMMERY|摘要)\*?\*?[:：]?\s*(.*?)(?:\n|$|\*?\*?(?:TAGS|标签)\*?\*?[:：]?)", markdown, re.S | re.I)
-    tags_match = re.search(r"\*?\*?(?:TAGS|标签)\*?\*?[:：]?\s*(.*?)(?:\n|$|\*?\*?(?:CONTENT|CONTENTS|正文)\*?\*?[:：]?)", markdown, re.S | re.I)
+    title_match = re.search(r"\*?\*?(?:TITLE|TITTLE|标题)\*?\*?[:：]?\s*(.*?)(?:$|\*?\*?(?:SUMMARY|SUMMERY|摘要)\*?\*?[:：]?)", markdown, re.S | re.I)
+    summary_match = re.search(r"\*?\*?(?:SUMMARY|SUMMERY|摘要)\*?\*?[:：]?\s*(.*?)(?:$|\*?\*?(?:TAGS|标签)\*?\*?[:：]?)", markdown, re.S | re.I)
+    tags_match = re.search(r"\*?\*?(?:TAGS|标签)\*?\*?[:：]?\s*(.*?)(?:$|\*?\*?(?:CONTENT|CONTENTS|正文)\*?\*?[:：]?)", markdown, re.S | re.I)
     content_match = re.search(r"\*?\*?(?:CONTENT|CONTENTS|正文)\*?\*?[:：]?\s*(.*)", markdown, re.S | re.I)
     
     title = title_match.group(1).strip() if title_match else ""
@@ -228,7 +242,20 @@ def _split_title_and_body(markdown: str, fallback_title: str) -> tuple[str, str,
         
     summary = summary_match.group(1).strip() if summary_match else ""
     tags_str = tags_match.group(1).strip() if tags_match else ""
-    content = content_match.group(1).strip() if content_match else markdown
+    
+    if content_match:
+        content = content_match.group(1).strip()
+    else:
+        # 兜底策略：如果 AI 漏写了 CONTENT:，我们要把它前面的 TITLE/SUMMARY/TAGS 截掉
+        last_match_end = 0
+        if tags_match:
+            last_match_end = tags_match.end()
+        elif summary_match:
+            last_match_end = summary_match.end()
+        elif title_match:
+            last_match_end = title_match.end()
+        
+        content = markdown[last_match_end:].strip()
     
     # 3. 兜底策略：如果没有成功用 CONTENT 结构切分（如 AI 未遵守格式），剔除首部客套话
     if not content_match:
@@ -237,6 +264,14 @@ def _split_title_and_body(markdown: str, fallback_title: str) -> tuple[str, str,
             # 如果 # 号之前包含少于 200 字的前言客套话，直接丢弃
             if len(parts[0].strip()) < 200:
                 content = "#" + parts[1]
+                
+    # 终极防漏机制：无论如何，强制清洗正文中可能残留的任何元数据标记头
+    # 这从根本上杜绝了 TITLE/SUMMARY/TAGS/CONTENT 泄漏到正文中的可能性
+    content = re.sub(r"^\*?\*?(?:TITLE|TITTLE|标题)\*?\*?[:：].*?(?:\n|$)", "", content, flags=re.I | re.M)
+    content = re.sub(r"^\*?\*?(?:SUMMARY|SUMMERY|摘要)\*?\*?[:：].*?(?:\n|$)", "", content, flags=re.I | re.M)
+    content = re.sub(r"^\*?\*?(?:TAGS|标签)\*?\*?[:：].*?(?:\n|$)", "", content, flags=re.I | re.M)
+    content = re.sub(r"^\*?\*?(?:CONTENT|CONTENTS|正文)\*?\*?[:：]\s*", "", content, flags=re.I | re.M)
+    content = content.strip()
                 
     # 4. 暴力去噪：把那些 AI 味儿十足的“欢迎评论”、“以上就是我为您...”等客套话、前言、后记、免责声明彻底物理抹除
     noise_patterns = [
@@ -257,6 +292,9 @@ def _split_title_and_body(markdown: str, fallback_title: str) -> tuple[str, str,
         r"记得点赞关注哦.*",
         r"大家对此有什么看法？.*",
         r"欢迎大家在评论区讨论.*",
+        r"本文含人工智能生成或辅助创作内容.*",
+        r"本文由人工智能.*",
+        r"内容由AI.*",
     ]
     for pattern in noise_patterns:
         content = re.sub(pattern, "", content, flags=re.S | re.M).strip()
@@ -378,17 +416,32 @@ def _generate_ai_image(settings: Settings, topic_id: str, prompt: str, index: in
         print("警告：未配置 OPENAI_API_KEY，无法生成 AI 图片。")
         return None, None
         
-    headers = {
-        "Authorization": f"Bearer {settings.openai_api_key}",
-        "Content-Type": "application/json"
-    }
-    url = f"{settings.openai_base_url}/images/generations"
-    payload = {
-        "model": settings.image_generate_model,
-        "prompt": prompt,
-        "n": 1,
-        "size": "1024x1024"
-    }
+    if settings.ark_api_key:
+        print("检测到 ARK_API_KEY，使用 Doubao-Seedream 模型生成图片...", flush=True)
+        headers = {
+            "Authorization": f"Bearer {settings.ark_api_key}",
+            "Content-Type": "application/json"
+        }
+        url = "https://ark.cn-beijing.volces.com/api/v3/images/generations"
+        payload = {
+            "model": "doubao-seedream-5-0-260128",
+            "prompt": prompt,
+            "size": "2K",
+            "output_format": "jpeg",
+            "watermark": False
+        }
+    else:
+        headers = {
+            "Authorization": f"Bearer {settings.openai_api_key}",
+            "Content-Type": "application/json"
+        }
+        url = f"{settings.openai_base_url}/images/generations"
+        payload = {
+            "model": settings.image_generate_model,
+            "prompt": prompt,
+            "n": 1,
+            "size": "1024x1024"
+        }
     try:
         response = requests.post(url, headers=headers, json=payload, timeout=60)
         response.raise_for_status()
@@ -425,7 +478,32 @@ def save_draft(
     markdown_path = drafts_dir / f"draft-{topic_id}-{safe_account}.md"
     metadata_path = drafts_dir / f"draft-{topic_id}-{safe_account}.json"
     title, body_raw, summary_ai, tags_ai = _split_title_and_body(markdown, topic.title)
-    
+
+    # === 第二道拒答校验（标题 + 正文双重检测）===
+    # generate_markdown 只能检测原始 LLM 输出，但 _split_title_and_body 解析后
+    # 有可能将 AI 错误说明截成标题（如"信息不足无法输出"），需在保存前再次拦截。
+    _draft_refusal_keywords = [
+        "素材内容未提供", "无法完成输出", "素材原文为空", "素材原文区域为空白",
+        "信息不足无法输出", "信息不足，无法", "未包含任何具体", "当前无可用素材",
+        "根据核心原则，原文是分析的基础", "依据核心原则第一条",
+        "没有实质素材", "无法提炼核心", "紧急情况说明", "无法生成",
+        "作为AI", "作为人工智能", "抱歉，", "对不起，",
+        "无法为您完成", "无法完成此次任务", "无法完成该任务",
+        "缺乏素材", "素材信息不足", "不足以完成分析",
+    ]
+    for _kw in _draft_refusal_keywords:
+        if _kw in title:
+            raise ValueError(
+                f"草稿标题包含 AI 拒答/报错信息（关键词：'{_kw}'），已拦截保存。"
+                f" 标题内容：{title[:60]}"
+            )
+        if _kw in body_raw:
+            raise ValueError(
+                f"草稿正文包含 AI 拒答/报错信息（关键词：'{_kw}'），已拦截保存。"
+                f" 正文前60字：{body_raw[:60]}"
+            )
+    # === 第二道校验结束 ===
+
     # 直接使用原文自带的图片作为素材
     source_image_urls = (
         list(article.image_urls)
@@ -464,7 +542,9 @@ def save_draft(
     
     body_html = markdown_to_html(body)
 
-    markdown_path.write_text(markdown.strip() + "\n", encoding="utf-8")
+    import re
+    cleaned_markdown = re.sub(r"<think>.*?(?:</think>|$)", "", markdown, flags=re.S | re.I).strip()
+    markdown_path.write_text(cleaned_markdown + "\n", encoding="utf-8")
     metadata_path.write_text(
         json.dumps(
             {

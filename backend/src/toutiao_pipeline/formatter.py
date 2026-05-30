@@ -8,6 +8,9 @@ def markdown_to_html(markdown_text: str) -> str:
 
 
 def markdown_to_plain_text(markdown_text: str) -> str:
+    import re
+    # 彻底去除所有的 Markdown 图片标签
+    markdown_text = re.sub(r'!\[.*?\]\(.*?\)', '', markdown_text)
     lines = markdown_text.splitlines()
     normalized = []
     for line in lines:

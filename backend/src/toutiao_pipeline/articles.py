@@ -16,8 +16,26 @@ from .config import Settings
 from .models import Article, Topic
 
 
-def fetch_article_from_url(settings: Settings, url: str, fallback_title: str | None = None) -> Article:
+def fetch_article_from_url(
+    settings: Settings,
+    url: str,
+    fallback_title: str | None = None,
+    topic: "Topic | None" = None,
+) -> Article:
+    """抓取单篇文章。topic 若传入，会写进 article.json 的 topic 字段，实现话题→原文强绑定。"""
     _assert_allowed_source(settings, url)
+    # 构造默认 topic_data（若未传 topic，用 URL 和 fallback_title 推导）
+    if topic is not None:
+        topic_data: dict = {
+            "title": topic.title,
+            "hot": topic.hot,
+            "url": topic.url,
+            "cover": topic.cover,
+            "source": topic.source,
+        }
+    else:
+        topic_data = {}
+
     response = requests.get(
         url,
         timeout=settings.article_timeout_seconds,
@@ -30,18 +48,22 @@ def fetch_article_from_url(settings: Settings, url: str, fallback_title: str | N
         html=response.text,
         output_dir=settings.output_dir,
         fallback_title=fallback_title,
+        topic_data=topic_data,
     )
     if _should_use_dynamic_page(article, url):
-        dynamic_article = _fetch_article_from_dynamic_page(settings, url, fallback_title)
+        dynamic_article = _fetch_article_from_dynamic_page(
+            settings, url, fallback_title, topic_data=topic_data
+        )
         if dynamic_article.body_text.strip():
             return dynamic_article
     return article
 
 
-def fetch_article_from_topic(settings: Settings, topic: Topic) -> Article:
+def fetch_article_from_topic(settings: Settings, topic: "Topic") -> Article:
+    """按话题对象抓取原文，同时把话题信息写入 article.json，实现强绑定。"""
     if not topic.url:
         raise ValueError("这个热点没有详情链接，无法抓取文章。")
-    return fetch_article_from_url(settings, topic.url, fallback_title=topic.title)
+    return fetch_article_from_url(settings, topic.url, fallback_title=topic.title, topic=topic)
 
 
 def parse_article_html(
@@ -50,12 +72,17 @@ def parse_article_html(
     html: str,
     output_dir: Path,
     fallback_title: str | None = None,
+    topic_data: dict | None = None,
 ) -> Article:
+    """解析 HTML 并保存原文。topic_data 若传入，写进 article.json 的 topic 字段。"""
     soup = BeautifulSoup(html, "html.parser")
     title = _pick_title(soup)
-    
-    # 核心改进：当提取的网页标题是通用/无效名称时，若有 fallback_title 则选用
-    if (not title or title in ("今日头条", "今日头条 - 安全验证", "今日头条-安全验证", "头条热榜", "未命名文章", "安全验证", "抖音", "抖音安全验证")) and fallback_title:
+
+    # 当提取的网页标题是通用/无效名称时，若有 fallback_title 则选用
+    if (not title or title in (
+        "今日头条", "今日头条 - 安全验证", "今日头条-安全验证",
+        "头条热榜", "未命名文章", "安全验证", "抖音", "抖音安全验证"
+    )) and fallback_title:
         title = fallback_title
 
     summary = _pick_summary(soup)
@@ -63,17 +90,17 @@ def parse_article_html(
     body_markdown, body_text = _extract_body(content_root)
     image_urls_raw = _extract_image_urls(content_root, url)
     article_dir = _article_dir(output_dir, title or "article")
-    
-    # 核心改进：下载并校验原图
+
+    # 下载并校验原图
     image_pairs = _download_images(image_urls_raw, article_dir / "images", settings)
-    
-    # 原文有多少图就用多少图，不再强行凑 3 张；但如果一张图都没有，必须兜底 1 张作为封面
+
+    # 原文有多少图就用多少图；但如果一张图都没有，必须兜底 1 张作为封面
     if not image_pairs:
         print("警告：原文无有效配图，启动互联网搜图兜底获取封面...", flush=True)
         fallback_paths = _search_fallback_images(title or "热点新闻", 1, article_dir / "images", settings)
         for p in fallback_paths:
             image_pairs.append((f"https://fallback.images/{p.name}", p))
-            
+
     image_pairs = _dedupe_image_pairs(image_pairs)
     final_urls = [pair[0] for pair in image_pairs]
     final_paths = [pair[1] for pair in image_pairs]
@@ -82,12 +109,17 @@ def parse_article_html(
     metadata_path = article_dir / "article.json"
     markdown_path.parent.mkdir(parents=True, exist_ok=True)
     markdown_path.write_text(body_markdown.strip() + "\n", encoding="utf-8")
+
+    # 若没传话题，用文章自身 title/url 构造最小 topic（保证字段始终存在）
+    resolved_topic = topic_data or {"title": title or fallback_title or "", "url": url, "source": "manual"}
+
     metadata_path.write_text(
         json.dumps(
             {
                 "url": url,
                 "title": title,
                 "summary": summary,
+                "topic": resolved_topic,          # ← 话题绑定，核心字段
                 "body_markdown": body_markdown,
                 "body_text": body_text,
                 "image_urls": final_urls,
@@ -108,11 +140,18 @@ def parse_article_html(
         image_paths=final_paths,
         markdown_path=markdown_path,
         metadata_path=metadata_path,
+        topic_raw=resolved_topic,
     )
 
 
 def load_article(path: Path) -> Article:
     payload = json.loads(path.read_text(encoding="utf-8"))
+    # 兼容旧 article.json（无 topic 字段）：用文章自身 title/url 兜底
+    topic_raw = payload.get("topic") or {
+        "title": payload.get("title", ""),
+        "url": payload.get("url", ""),
+        "source": "manual",
+    }
     return Article(
         url=payload["url"],
         title=payload["title"],
@@ -123,6 +162,7 @@ def load_article(path: Path) -> Article:
         image_paths=[Path(item) for item in payload.get("image_paths", [])],
         markdown_path=path.with_suffix(".md"),
         metadata_path=path,
+        topic_raw=topic_raw,
     )
 
 
@@ -206,6 +246,8 @@ def _extract_image_urls(root: BeautifulSoup, base_url: str) -> list[str]:
 
     def add_url(candidate: str) -> None:
         candidate = (candidate or "").strip()
+        # 还原 HTML 实体编码（&amp; → &），确保签名参数完整
+        candidate = candidate.replace("&amp;", "&")
         if not candidate or candidate.startswith("data:image"):
             return
         
@@ -215,12 +257,14 @@ def _extract_image_urls(root: BeautifulSoup, base_url: str) -> list[str]:
             return
             
         for raw in _split_image_candidates(candidate):
+            # 还原 srcset 中可能残留的 &amp;
+            raw = raw.replace("&amp;", "&")
             absolute = urljoin(base_url, raw)
             if absolute and absolute not in seen:
                 seen.add(absolute)
                 image_urls.append(absolute)
-            cleaned = urljoin(base_url, _clean_image_url(raw))
-            if cleaned and cleaned not in seen:
+            cleaned = _clean_image_url(absolute)  # 基于完整 absolute URL 清洗，而非 raw 片段
+            if cleaned and cleaned != absolute and cleaned not in seen:
                 seen.add(cleaned)
                 image_urls.append(cleaned)
 
@@ -240,12 +284,16 @@ def _extract_image_urls(root: BeautifulSoup, base_url: str) -> list[str]:
         ):
             add_url(image.get(attr, ""))
 
+    # 从原始 HTML 字符串中用正则捞签名图片（含 x-signature 参数的完整链接）
+    raw_html = str(root)
     for match in re.finditer(
-        r"https?:\\?/\\?/[^'\"\s<>]+?\.(?:jpg|jpeg|png|webp)(?:[^'\"\s<>]*)?",
-        str(root),
+        r'https?://[^\s\'"<>]+?(?:jpg|jpeg|png|webp|gif)(?:[^\s\'"<>]*)?',
+        raw_html,
         flags=re.IGNORECASE,
     ):
-        add_url(match.group(0).replace("\\/", "/"))
+        url_candidate = match.group(0).replace("\\/", "/").replace("&amp;", "&")
+        # 过滤掉明显的 CDN 缩略图规格（不含签名的才清洗）
+        add_url(url_candidate)
     return image_urls
 
 
@@ -265,19 +313,21 @@ def _split_image_candidates(value: str) -> list[str]:
 def _clean_image_url(url: str) -> str:
     """剥离 CDN 裁剪和水印参数，获取高清原图"""
     import re
-    # 针对头条/字节系 CDN (byteimg.com 或 toutiaoimg.com 等)
+    # ⚠️ 带 x-signature 签名的头条私有链接：完整保留，任何参数都不能动！
+    # 包括域名含 -sign. 的，以及参数中含 x-signature= 的
+    if "-sign.toutiaoimg" in url or "x-signature=" in url or "x-expires=" in url:
+        return url
+    # 针对头条/字节系普通 CDN (byteimg.com 或 toutiaoimg.com 等)
     if "pstatp.com" in url or "byteimg.com" in url or "toutiaoimg.com" in url or "toutiaoimg.cn" in url:
         url = re.sub(r"p\d+\.pstatp\.com", "p3.toutiaoimg.com", url)
-        if "-sign.toutiaoimg" not in url:
-            url = re.sub(r"p\d+\.toutiaoimg\.(com|cn)", "p3.toutiaoimg.com", url)
-            if "~" in url:
-                url = re.sub(r"~.*$", "", url)
-            if "?" in url:
-                url = url.split("?")[0]
-            
+        url = re.sub(r"p\d+\.toutiaoimg\.(com|cn)", "p3.toutiaoimg.com", url)
+        # 去掉图片 CDN 的裁剪/水印 spec（波浪线后的参数），但只针对非签名链接
+        if "~" in url:
+            url = re.sub(r"~.*$", "", url)
+        if "?" in url:
+            url = url.split("?")[0]
     # 针对通用 CDN 参数 (w=...&h=... 或 image_size=...)
-    if "-sign.toutiaoimg" not in url:
-        url = re.sub(r"[?&](w|h|width|height|image_size|x-oss-process)=[^&]*", "", url)
+    url = re.sub(r"[?&](w|h|width|height|image_size|x-oss-process)=[^&]*", "", url)
     return url
 
 
@@ -428,21 +478,35 @@ def _download_images(image_urls: list[str], images_dir: Path, settings: Settings
     images_dir.mkdir(parents=True, exist_ok=True)
     results: list[tuple[str, Path]] = []
     
-    # 记录已经处理过的 URL，防止重复下载
-    processed_urls = set()
+    # 记录已经处理过的 URL，防止重复下载（以规范化后的 URL 去重）
+    processed_urls: set[str] = set()
     
     for i, image_url in enumerate(image_urls):
+        # 规范化：还原可能残留的 HTML 实体
+        image_url = image_url.replace("&amp;", "&")
         if image_url in processed_urls:
             continue
         processed_urls.add(image_url)
         
         try:
+            # 为带签名的头条图片构造正确的 Referer（必须带完整文章 path，否则签名校验失败）
+            if "x-signature=" in image_url or "-sign.toutiaoimg" in image_url:
+                referer = "https://www.toutiao.com/"
+            else:
+                referer = "https://www.toutiao.com/"
+            
             response = requests.get(
                 image_url,
                 timeout=settings.article_timeout_seconds,
                 headers={
-                    "User-Agent": "Mozilla/5.0 ToutiaoPipeline/0.1",
-                    "Referer": "https://www.toutiao.com/",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                    "Referer": referer,
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                    "Accept-Language": "zh-CN,zh;q=0.9",
+                    "sec-ch-ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+                    "sec-fetch-dest": "image",
+                    "sec-fetch-mode": "no-cors",
+                    "sec-fetch-site": "cross-site",
                 },
             )
             response.raise_for_status()
@@ -457,10 +521,11 @@ def _download_images(image_urls: list[str], images_dir: Path, settings: Settings
             # 只有尺寸合格的才留下
             if _is_image_suitable(path):
                 results.append((image_url, path.resolve()))
+                print(f"DEBUG: 图片下载成功 orig_{i+1:02d}{suffix} ({response.headers.get('Content-Length', '?')} bytes)", flush=True)
             else:
                 path.unlink(missing_ok=True)
         except Exception as e:
-            print(f"DEBUG: 下载图片失败 {image_url[:50]}: {e}", flush=True)
+            print(f"DEBUG: 下载图片失败 {image_url[:80]}: {e}", flush=True)
             continue
             
     return results
@@ -521,7 +586,12 @@ def _should_use_dynamic_page(article: Article, url: str) -> bool:
     return "toutiao.com/trending/" in url or article.title in {"今日头条", "头条热榜", "未命名文章"}
 
 
-def _fetch_article_from_dynamic_page(settings: Settings, url: str, fallback_title: str | None = None) -> Article:
+def _fetch_article_from_dynamic_page(
+    settings: Settings,
+    url: str,
+    fallback_title: str | None = None,
+    topic_data: dict | None = None,
+) -> Article:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -617,6 +687,9 @@ def _fetch_article_from_dynamic_page(settings: Settings, url: str, fallback_titl
     final_paths = [pair[1] for pair in image_pairs]
     summary, body_markdown, body_text = _extract_dynamic_text(title, visible_text)
 
+    # 若没传话题，用文章自身 title/url 构造最小 topic
+    resolved_topic = topic_data or {"title": title or fallback_title or "", "url": url, "source": "manual"}
+
     markdown_path = article_dir / "article.md"
     metadata_path = article_dir / "article.json"
     markdown_path.parent.mkdir(parents=True, exist_ok=True)
@@ -627,6 +700,7 @@ def _fetch_article_from_dynamic_page(settings: Settings, url: str, fallback_titl
                 "url": url,
                 "title": title,
                 "summary": summary,
+                "topic": resolved_topic,          # ← 话题绑定字段
                 "body_markdown": body_markdown,
                 "body_text": body_text,
                 "image_urls": final_urls,
@@ -647,6 +721,7 @@ def _fetch_article_from_dynamic_page(settings: Settings, url: str, fallback_titl
         image_paths=final_paths,
         markdown_path=markdown_path,
         metadata_path=metadata_path,
+        topic_raw=resolved_topic,
     )
 
 

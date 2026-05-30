@@ -55,8 +55,19 @@ def _clear_stop_flag(settings: Settings) -> None:
 def stop_loop(settings: Settings) -> None:
     """Write stop flag — the loop will exit after the current account finishes."""
     flag = _loop_stop_flag_path(settings)
+    already_stopping = flag.exists()
     flag.parent.mkdir(parents=True, exist_ok=True)
     flag.write_text("stop", encoding="utf-8")
+    
+    status = read_loop_status(settings)
+    if status.get("running"):
+        if already_stopping:
+            # Force reset if user clicked stop again (e.g. process died)
+            status["running"] = False
+            status["phase"] = "stopped"
+        else:
+            status["phase"] = "stopping"
+        _write_loop_status(settings, status)
 
 
 # ── Quota helpers ─────────────────────────────────────────────────────────────

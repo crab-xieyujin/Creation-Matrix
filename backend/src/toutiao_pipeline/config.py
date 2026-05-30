@@ -50,6 +50,7 @@ class Settings:
     toutiao_db_file: Path
     image_style_modifier: str
     image_generate_model: str
+    ark_api_key: str
 
 
 @dataclass(slots=True)
@@ -142,6 +143,7 @@ def load_settings() -> Settings:
             "3D render, minimalist tech style, claymation texture, octane render, trending on artstation, studio lighting"
         ).strip(),
         image_generate_model=os.getenv("IMAGE_GENERATE_MODEL", "dall-e-3").strip(),
+        ark_api_key=os.getenv("ARK_API_KEY", "").strip(),
     )
 
 
